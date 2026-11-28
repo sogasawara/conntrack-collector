@@ -9,6 +9,8 @@ bin/
 # Local env / secrets
 *.env
 hosts.conf
+web.json
+*.pem
 
 # OS / Editor
 .DS_Store

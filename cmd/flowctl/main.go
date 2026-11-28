@@ -51,6 +51,18 @@ func main() {
 	if err != nil {
 		log.Fatalf("Invalid time window: %v", err)
 	}
+	if *portFlag < 0 || *portFlag > 65535 {
+		log.Fatalf("Invalid --port %d (must be 0-65535)", *portFlag)
+	}
+	switch *formatFlag {
+	case "table", "json":
+	case "csv":
+		if subcmd != "query" && subcmd != "flows" {
+			log.Fatalf("--format csv is only available for the query command")
+		}
+	default:
+		log.Fatalf("Invalid --format %q (use table, json or csv)", *formatFlag)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -155,7 +167,11 @@ func parseExtendedDuration(s string) (time.Duration, error) {
 		}
 		return time.Duration(days) * 24 * time.Hour, nil
 	}
-	return time.ParseDuration(s)
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	return d, nil
 }
 
 func outputHosts(hosts []store.HostSummary, format string) {

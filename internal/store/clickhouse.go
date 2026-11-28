@@ -3,10 +3,13 @@ package store
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"conntrack-collector/internal/model"
@@ -17,6 +20,27 @@ import (
 
 //go:embed schema.sql
 var schemaSQL string
+
+var (
+	// ErrInvalidFilter marks a query filter the caller got wrong (bad IP,
+	// CIDR or protocol), as opposed to a failure talking to ClickHouse.
+	ErrInvalidFilter = errors.New("invalid filter")
+
+	// ErrInvalidBatch marks an insert that failed while converting rows on
+	// the client. Retrying the same rows cannot succeed.
+	ErrInvalidBatch = errors.New("invalid batch")
+
+	databaseNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
+
+// codeUnknownDatabase is ClickHouse's UNKNOWN_DATABASE error code.
+const codeUnknownDatabase = 81
+
+// statsConcurrency bounds how many of one stats request's queries run at once.
+const statsConcurrency = 4
+
+// maxFilledBuckets bounds how many time-series points a response may carry.
+const maxFilledBuckets = 2000
 
 // Config configures the ClickHouse connection.
 type Config struct {
@@ -104,8 +128,8 @@ type StatsResponse struct {
 	BucketSeconds int          `json:"bucket_seconds"`
 }
 
-// Open connects to ClickHouse using the native TCP protocol with LZ4 compression.
-func Open(ctx context.Context, cfg Config) (*Store, error) {
+// withDefaults fills unset connection settings and validates the database name.
+func (cfg Config) withDefaults() (Config, error) {
 	if cfg.Addr == "" {
 		cfg.Addr = "127.0.0.1:9000"
 	}
@@ -115,11 +139,17 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	if cfg.Username == "" {
 		cfg.Username = "netflow"
 	}
+	if !databaseNameRE.MatchString(cfg.Database) {
+		return cfg, fmt.Errorf("invalid ClickHouse database name %q", cfg.Database)
+	}
+	return cfg, nil
+}
 
+func connect(ctx context.Context, cfg Config, database string) (driver.Conn, error) {
 	conn, err := clickhouse.Open(&clickhouse.Options{
 		Addr: []string{cfg.Addr},
 		Auth: clickhouse.Auth{
-			Database: cfg.Database,
+			Database: database,
 			Username: cfg.Username,
 			Password: cfg.Password,
 		},
@@ -134,12 +164,77 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse open failed: %w", err)
 	}
-
 	if err := conn.Ping(ctx); err != nil {
+		conn.Close()
 		return nil, fmt.Errorf("clickhouse ping %s failed: %w", cfg.Addr, err)
 	}
+	return conn, nil
+}
 
+// Open connects to ClickHouse using the native TCP protocol with LZ4
+// compression. All tables are addressed relative to cfg.Database.
+func Open(ctx context.Context, cfg Config) (*Store, error) {
+	cfg, err := cfg.withDefaults()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := connect(ctx, cfg, cfg.Database)
+	if err != nil {
+		return nil, err
+	}
 	return &Store{conn: conn, cfg: cfg}, nil
+}
+
+// OpenAndInit opens the store for writing: it creates the database if it does
+// not exist yet and makes sure the tables and materialized view are present.
+func OpenAndInit(ctx context.Context, cfg Config) (*Store, error) {
+	cfg, err := cfg.withDefaults()
+	if err != nil {
+		return nil, err
+	}
+
+	s, err := Open(ctx, cfg)
+	if isUnknownDatabase(err) {
+		// A connection cannot select a database that does not exist, so it
+		// has to be created over a connection to the server default.
+		if err := createDatabase(ctx, cfg); err != nil {
+			return nil, err
+		}
+		s, err = Open(ctx, cfg)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := s.EnsureSchema(ctx); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func createDatabase(ctx context.Context, cfg Config) error {
+	conn, err := connect(ctx, cfg, "")
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// The name is validated by withDefaults, so it is safe to interpolate.
+	if err := conn.Exec(ctx, "CREATE DATABASE IF NOT EXISTS `"+cfg.Database+"`"); err != nil {
+		return fmt.Errorf("create database %s failed: %w", cfg.Database, err)
+	}
+	return nil
+}
+
+func isUnknownDatabase(err error) bool {
+	var ex *clickhouse.Exception
+	return errors.As(err, &ex) && ex.Code == codeUnknownDatabase
+}
+
+// IsServerRejection reports whether ClickHouse itself answered with an error,
+// as opposed to the server being unreachable.
+func IsServerRejection(err error) bool {
+	var ex *clickhouse.Exception
+	return errors.As(err, &ex)
 }
 
 // Close closes the underlying ClickHouse connection pool.
@@ -168,14 +263,16 @@ func firstLine(s string) string {
 	return s
 }
 
-// InsertFlows writes a batch of normalized flow records into netflow.flows.
+// InsertFlows writes a batch of normalized flow records into the flows table.
+// An error wrapping ErrInvalidBatch means the rows themselves were refused
+// and a retry cannot help.
 func (s *Store) InsertFlows(ctx context.Context, flows []model.Flow) error {
 	if len(flows) == 0 {
 		return nil
 	}
 
 	batch, err := s.conn.PrepareBatch(ctx, `
-		INSERT INTO netflow.flows (
+		INSERT INTO flows (
 			received_at, flow_start, flow_end, exporter_ip, host,
 			protocol_version, observation_domain, ip_version,
 			src_ip, dst_ip, src_port, dst_port,
@@ -224,17 +321,36 @@ func (s *Store) InsertFlows(ctx context.Context, flows []model.Flow) error {
 			f.SamplerID,
 		)
 		if err != nil {
-			return fmt.Errorf("batch append failed: %w", err)
+			_ = batch.Abort()
+			return fmt.Errorf("%w: append failed: %w", ErrInvalidBatch, err)
 		}
 	}
 
 	return batch.Send()
 }
 
+// queryEach runs a query and calls scan for every row. Unlike a bare
+// rows.Next loop it reports errors that end the result early, such as a
+// timeout, so a truncated result is never mistaken for a complete one.
+func (s *Store) queryEach(ctx context.Context, query string, args []any, scan func(driver.Rows) error) error {
+	rows, err := s.conn.Query(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := scan(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 // ListHosts returns active exporter hosts seen within [from, to].
 func (s *Store) ListHosts(ctx context.Context, from, to time.Time) ([]HostSummary, error) {
 	from, to = normalizeWindow(from, to)
-	rows, err := s.conn.Query(ctx, `
+	var hosts []HostSummary
+	err := s.queryEach(ctx, `
 		SELECT
 			host,
 			any(exporter_ip) AS exp_ip,
@@ -243,32 +359,29 @@ func (s *Store) ListHosts(ctx context.Context, from, to time.Time) ([]HostSummar
 			sum(bytes) AS total_bytes,
 			max(flow_end) AS last_seen,
 			groupUniqArray(protocol_version) AS protos
-		FROM netflow.flows
+		FROM flows
 		WHERE flow_end >= ? AND flow_end <= ?
 		GROUP BY host
 		ORDER BY total_bytes DESC
-	`, from.UTC(), to.UTC())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var hosts []HostSummary
-	for rows.Next() {
+	`, []any{from, to}, func(rows driver.Rows) error {
 		var h HostSummary
 		var expIP net.IP
 		if err := rows.Scan(&h.Host, &expIP, &h.FlowCount, &h.TotalPackets, &h.TotalBytes, &h.LastSeen, &h.ProtocolVersions); err != nil {
-			return nil, err
+			return err
 		}
 		h.ExporterIP = model.DisplayIP(expIP)
 		hosts = append(hosts, h)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return hosts, rows.Err()
+	return hosts, nil
 }
 
 // QueryFlows returns matching raw flow records ordered newest-first.
 func (s *Store) QueryFlows(ctx context.Context, f QueryFilter) ([]model.Flow, error) {
-	whereSQL, args, err := buildFlowWhere(f)
+	whereSQL, args, err := buildFlowWhere(f, rawSource)
 	if err != nil {
 		return nil, err
 	}
@@ -294,20 +407,14 @@ func (s *Store) QueryFlows(ctx context.Context, f QueryFilter) ([]model.Flow, er
 			post_nat_src_ip, post_nat_dst_ip, post_nat_src_port, post_nat_dst_port, has_nat,
 			proto, tcp_flags, packets, bytes,
 			ingress_ifindex, egress_ifindex, tos, src_as, dst_as, next_hop, sampler_id
-		FROM netflow.flows
+		FROM flows
 		WHERE %s
 		ORDER BY flow_end DESC
 		LIMIT ? OFFSET ?
 	`, whereSQL)
 
-	rows, err := s.conn.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	flows := make([]model.Flow, 0, limit)
-	for rows.Next() {
+	err = s.queryEach(ctx, query, args, func(rows driver.Rows) error {
 		var item model.Flow
 		var hasNAT uint8
 		if err := rows.Scan(
@@ -318,7 +425,7 @@ func (s *Store) QueryFlows(ctx context.Context, f QueryFilter) ([]model.Flow, er
 			&item.Proto, &item.TCPFlags, &item.Packets, &item.Bytes,
 			&item.IngressIfIndex, &item.EgressIfIndex, &item.ToS, &item.SrcAS, &item.DstAS, &item.NextHop, &item.SamplerID,
 		); err != nil {
-			return nil, err
+			return err
 		}
 		item.HasNAT = hasNAT == 1
 		item.ExporterIPStr = model.DisplayIP(item.ExporterIP)
@@ -330,8 +437,50 @@ func (s *Store) QueryFlows(ctx context.Context, f QueryFilter) ([]model.Flow, er
 		item.ProtoName = model.ProtoName(item.Proto)
 		item.TCPFlagsStr = model.FormatTCPFlags(item.TCPFlags)
 		flows = append(flows, item)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return flows, rows.Err()
+	return flows, nil
+}
+
+// statsSource describes a table that aggregate queries can read from.
+type statsSource struct {
+	table    string
+	timeCol  string
+	flows    string // expression counting flows
+	natFlows string // expression counting NAT-translated flows
+	rollup   bool
+}
+
+var (
+	rawSource = statsSource{
+		table:    "flows",
+		timeCol:  "flow_end",
+		flows:    "count()",
+		natFlows: "countIf(has_nat = 1)",
+	}
+	// rollupSource is the per-minute SummingMergeTree fed by flows_1m_mv. It
+	// has no ports other than dst_port and no post-NAT addresses.
+	rollupSource = statsSource{
+		table:    "flows_1m",
+		timeCol:  "minute",
+		flows:    "sum(flow_count)",
+		natFlows: "sumIf(flow_count, has_nat = 1)",
+		rollup:   true,
+	}
+)
+
+// statsSourceFor picks the rollup whenever it can answer the filter. IP and
+// port filters match post-NAT addresses and source ports, which only the raw
+// table holds. The rollup works in whole minutes, so its window starts at the
+// beginning of the minute containing From.
+func statsSourceFor(f QueryFilter) statsSource {
+	if strings.TrimSpace(f.IP) == "" && f.Port == 0 {
+		return rollupSource
+	}
+	return rawSource
 }
 
 // GetStats computes summary totals, top talkers, top ports, protocol splits, and time-series buckets.
@@ -339,7 +488,8 @@ func (s *Store) GetStats(ctx context.Context, f QueryFilter) (*StatsResponse, er
 	from, to := normalizeWindow(f.From, f.To)
 	f.From, f.To = from, to
 
-	whereSQL, args, err := buildFlowWhere(f)
+	src := statsSourceFor(f)
+	whereSQL, args, err := buildFlowWhere(f, src)
 	if err != nil {
 		return nil, err
 	}
@@ -350,150 +500,198 @@ func (s *Store) GetStats(ctx context.Context, f QueryFilter) (*StatsResponse, er
 		BucketSeconds: chooseBucketSeconds(from, to),
 	}
 
-	// 1. Totals
-	totalsQuery := fmt.Sprintf(`
-		SELECT
-			count() AS total_flows,
-			sum(packets) AS total_packets,
-			sum(bytes) AS total_bytes,
-			countIf(has_nat = 1) AS nat_flows
-		FROM netflow.flows
-		WHERE %s
-	`, whereSQL)
-	if err := s.conn.QueryRow(ctx, totalsQuery, args...).Scan(&resp.TotalFlows, &resp.TotalPackets, &resp.TotalBytes, &resp.NATFlows); err != nil {
-		return nil, err
+	// Each task fills its own fields of resp, so they can run concurrently.
+	totals := func(ctx context.Context) error {
+		return s.conn.QueryRow(ctx, fmt.Sprintf(`
+			SELECT %s AS total_flows, sum(packets) AS total_packets, sum(bytes) AS total_bytes, %s AS nat_flows
+			FROM %s WHERE %s
+		`, src.flows, src.natFlows, src.table, whereSQL), args...).
+			Scan(&resp.TotalFlows, &resp.TotalPackets, &resp.TotalBytes, &resp.NATFlows)
 	}
 
-	// 2. Protocol version split
-	verRows, err := s.conn.Query(ctx, fmt.Sprintf(`
-		SELECT protocol_version, count() AS c, sum(bytes) AS b
-		FROM netflow.flows WHERE %s
-		GROUP BY protocol_version ORDER BY b DESC
-	`, whereSQL), args...)
+	byVersion := func(ctx context.Context) error {
+		return s.queryEach(ctx, fmt.Sprintf(`
+			SELECT protocol_version, %s AS c, sum(bytes) AS b
+			FROM %s WHERE %s
+			GROUP BY protocol_version ORDER BY b DESC
+		`, src.flows, src.table, whereSQL), args, func(rows driver.Rows) error {
+			var pc ProtoCount
+			if err := rows.Scan(&pc.Name, &pc.Flows, &pc.Bytes); err != nil {
+				return err
+			}
+			resp.ByVersion = append(resp.ByVersion, pc)
+			return nil
+		})
+	}
+
+	byProto := func(ctx context.Context) error {
+		return s.queryEach(ctx, fmt.Sprintf(`
+			SELECT proto, %s AS c, sum(bytes) AS b
+			FROM %s WHERE %s
+			GROUP BY proto ORDER BY b DESC LIMIT 10
+		`, src.flows, src.table, whereSQL), args, func(rows driver.Rows) error {
+			var p uint8
+			var pc ProtoCount
+			if err := rows.Scan(&p, &pc.Flows, &pc.Bytes); err != nil {
+				return err
+			}
+			pc.Name = model.ProtoName(p)
+			resp.ByProto = append(resp.ByProto, pc)
+			return nil
+		})
+	}
+
+	topIPs := func(column string, dst *[]TopIP) func(context.Context) error {
+		return func(ctx context.Context) error {
+			return s.queryEach(ctx, fmt.Sprintf(`
+				SELECT %s, %s AS c, sum(bytes) AS b
+				FROM %s WHERE %s
+				GROUP BY %s ORDER BY b DESC LIMIT 12
+			`, column, src.flows, src.table, whereSQL, column), args, func(rows driver.Rows) error {
+				var ip net.IP
+				var item TopIP
+				if err := rows.Scan(&ip, &item.Flows, &item.Bytes); err != nil {
+					return err
+				}
+				item.IP = model.DisplayIP(ip)
+				*dst = append(*dst, item)
+				return nil
+			})
+		}
+	}
+
+	topPorts := func(ctx context.Context) error {
+		return s.queryEach(ctx, fmt.Sprintf(`
+			SELECT dst_port, proto, %s AS c, sum(bytes) AS b
+			FROM %s WHERE %s AND dst_port > 0
+			GROUP BY dst_port, proto ORDER BY b DESC LIMIT 12
+		`, src.flows, src.table, whereSQL), args, func(rows driver.Rows) error {
+			var p uint8
+			var item TopPort
+			if err := rows.Scan(&item.Port, &p, &item.Flows, &item.Bytes); err != nil {
+				return err
+			}
+			item.Proto = model.ProtoName(p)
+			resp.TopDstPorts = append(resp.TopDstPorts, item)
+			return nil
+		})
+	}
+
+	timeSeries := func(ctx context.Context) error {
+		tsArgs := append([]any{resp.BucketSeconds}, args...)
+		var buckets []TimeBucket
+		err := s.queryEach(ctx, fmt.Sprintf(`
+			SELECT
+				toStartOfInterval(%s, INTERVAL ? SECOND) AS bucket,
+				%s AS flows,
+				sum(packets) AS packets,
+				sum(bytes) AS bytes
+			FROM %s
+			WHERE %s
+			GROUP BY bucket
+			ORDER BY bucket ASC
+		`, src.timeCol, src.flows, src.table, whereSQL), tsArgs, func(rows driver.Rows) error {
+			var b TimeBucket
+			if err := rows.Scan(&b.Timestamp, &b.Flows, &b.Packets, &b.Bytes); err != nil {
+				return err
+			}
+			buckets = append(buckets, b)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		resp.TimeSeries = fillTimeSeries(buckets, from, to, resp.BucketSeconds)
+		return nil
+	}
+
+	err = runLimited(ctx, statsConcurrency,
+		totals, byVersion, byProto,
+		topIPs("src_ip", &resp.TopSrcIPs), topIPs("dst_ip", &resp.TopDstIPs),
+		topPorts, timeSeries,
+	)
 	if err != nil {
 		return nil, err
 	}
-	for verRows.Next() {
-		var pc ProtoCount
-		if err := verRows.Scan(&pc.Name, &pc.Flows, &pc.Bytes); err != nil {
-			verRows.Close()
-			return nil, err
-		}
-		resp.ByVersion = append(resp.ByVersion, pc)
-	}
-	verRows.Close()
-
-	// 3. L4 Protocol split
-	protoRows, err := s.conn.Query(ctx, fmt.Sprintf(`
-		SELECT proto, count() AS c, sum(bytes) AS b
-		FROM netflow.flows WHERE %s
-		GROUP BY proto ORDER BY b DESC LIMIT 10
-	`, whereSQL), args...)
-	if err != nil {
-		return nil, err
-	}
-	for protoRows.Next() {
-		var p uint8
-		var pc ProtoCount
-		if err := protoRows.Scan(&p, &pc.Flows, &pc.Bytes); err != nil {
-			protoRows.Close()
-			return nil, err
-		}
-		pc.Name = model.ProtoName(p)
-		resp.ByProto = append(resp.ByProto, pc)
-	}
-	protoRows.Close()
-
-	// 4. Top source IPs
-	srcRows, err := s.conn.Query(ctx, fmt.Sprintf(`
-		SELECT src_ip, count() AS c, sum(bytes) AS b
-		FROM netflow.flows WHERE %s
-		GROUP BY src_ip ORDER BY b DESC LIMIT 12
-	`, whereSQL), args...)
-	if err != nil {
-		return nil, err
-	}
-	for srcRows.Next() {
-		var ip net.IP
-		var item TopIP
-		if err := srcRows.Scan(&ip, &item.Flows, &item.Bytes); err != nil {
-			srcRows.Close()
-			return nil, err
-		}
-		item.IP = model.DisplayIP(ip)
-		resp.TopSrcIPs = append(resp.TopSrcIPs, item)
-	}
-	srcRows.Close()
-
-	// 5. Top destination IPs
-	dstRows, err := s.conn.Query(ctx, fmt.Sprintf(`
-		SELECT dst_ip, count() AS c, sum(bytes) AS b
-		FROM netflow.flows WHERE %s
-		GROUP BY dst_ip ORDER BY b DESC LIMIT 12
-	`, whereSQL), args...)
-	if err != nil {
-		return nil, err
-	}
-	for dstRows.Next() {
-		var ip net.IP
-		var item TopIP
-		if err := dstRows.Scan(&ip, &item.Flows, &item.Bytes); err != nil {
-			dstRows.Close()
-			return nil, err
-		}
-		item.IP = model.DisplayIP(ip)
-		resp.TopDstIPs = append(resp.TopDstIPs, item)
-	}
-	dstRows.Close()
-
-	// 6. Top destination ports
-	portRows, err := s.conn.Query(ctx, fmt.Sprintf(`
-		SELECT dst_port, proto, count() AS c, sum(bytes) AS b
-		FROM netflow.flows WHERE %s AND dst_port > 0
-		GROUP BY dst_port, proto ORDER BY b DESC LIMIT 12
-	`, whereSQL), args...)
-	if err != nil {
-		return nil, err
-	}
-	for portRows.Next() {
-		var p uint8
-		var item TopPort
-		if err := portRows.Scan(&item.Port, &p, &item.Flows, &item.Bytes); err != nil {
-			portRows.Close()
-			return nil, err
-		}
-		item.Proto = model.ProtoName(p)
-		resp.TopDstPorts = append(resp.TopDstPorts, item)
-	}
-	portRows.Close()
-
-	// 7. Time-series buckets
-	tsArgs := append([]any{resp.BucketSeconds}, args...)
-	tsRows, err := s.conn.Query(ctx, fmt.Sprintf(`
-		SELECT
-			toStartOfInterval(flow_end, INTERVAL ? SECOND) AS bucket,
-			count() AS flows,
-			sum(packets) AS packets,
-			sum(bytes) AS bytes
-		FROM netflow.flows
-		WHERE %s
-		GROUP BY bucket
-		ORDER BY bucket ASC
-	`, whereSQL), tsArgs...)
-	if err != nil {
-		return nil, err
-	}
-	for tsRows.Next() {
-		var b TimeBucket
-		if err := tsRows.Scan(&b.Timestamp, &b.Flows, &b.Packets, &b.Bytes); err != nil {
-			tsRows.Close()
-			return nil, err
-		}
-		resp.TimeSeries = append(resp.TimeSeries, b)
-	}
-	tsRows.Close()
-
 	return resp, nil
+}
+
+// runLimited runs tasks with at most limit in flight and returns the first
+// error, cancelling the rest.
+func runLimited(ctx context.Context, limit int, tasks ...func(context.Context) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg       sync.WaitGroup
+		once     sync.Once
+		firstErr error
+		slots    = make(chan struct{}, limit)
+	)
+	fail := func(err error) {
+		once.Do(func() {
+			firstErr = err
+			cancel()
+		})
+	}
+
+	for _, task := range tasks {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-ctx.Done():
+				fail(ctx.Err())
+				return
+			}
+			if err := task(ctx); err != nil {
+				fail(err)
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
+}
+
+// fillTimeSeries returns one bucket per interval across [from, to], with
+// zeroes where no flows were recorded, so a chart shows gaps in traffic as
+// gaps. Buckets are aligned to multiples of the interval since the Unix
+// epoch, matching toStartOfInterval on a UTC column.
+func fillTimeSeries(rows []TimeBucket, from, to time.Time, bucketSeconds int) []TimeBucket {
+	step := int64(bucketSeconds)
+	if step <= 0 {
+		return rows
+	}
+	start := from.Unix() - floorMod(from.Unix(), step)
+	end := to.Unix() - floorMod(to.Unix(), step)
+	n := (end-start)/step + 1
+	if n <= 0 || n > maxFilledBuckets {
+		return rows
+	}
+
+	byStart := make(map[int64]TimeBucket, len(rows))
+	for _, r := range rows {
+		byStart[r.Timestamp.Unix()] = r
+	}
+	filled := make([]TimeBucket, 0, n)
+	for ts := start; ts <= end; ts += step {
+		b, ok := byStart[ts]
+		if !ok {
+			b = TimeBucket{Timestamp: time.Unix(ts, 0).UTC()}
+		}
+		filled = append(filled, b)
+	}
+	return filled
+}
+
+func floorMod(a, b int64) int64 {
+	m := a % b
+	if m < 0 {
+		m += b
+	}
+	return m
 }
 
 func normalizeWindow(from, to time.Time) (time.Time, time.Time) {
@@ -521,14 +719,21 @@ func chooseBucketSeconds(from, to time.Time) int {
 		return 900 // 15 min
 	case d <= 14*24*time.Hour:
 		return 3600 // 1 hour
-	default:
+	case d <= 90*24*time.Hour:
 		return 21600 // 6 hours
+	default:
+		return 86400 // 1 day
 	}
 }
 
-func buildFlowWhere(f QueryFilter) (string, []any, error) {
+// buildFlowWhere renders the filter as a WHERE clause for the given source.
+// Filter mistakes are reported as errors wrapping ErrInvalidFilter.
+func buildFlowWhere(f QueryFilter, src statsSource) (string, []any, error) {
 	from, to := normalizeWindow(f.From, f.To)
-	clauses := []string{"flow_end >= ?", "flow_end <= ?"}
+	if src.rollup {
+		from = from.Truncate(time.Minute)
+	}
+	clauses := []string{src.timeCol + " >= ?", src.timeCol + " <= ?"}
 	args := []any{from, to}
 
 	if host := strings.TrimSpace(f.Host); host != "" {
@@ -543,21 +748,27 @@ func buildFlowWhere(f QueryFilter) (string, []any, error) {
 		clauses = append(clauses, "has_nat = 1")
 	}
 	if f.Port > 0 {
+		if src.rollup {
+			return "", nil, errors.New("port filter is not available on the rollup table")
+		}
 		clauses = append(clauses, "(src_port = ? OR dst_port = ? OR post_nat_src_port = ? OR post_nat_dst_port = ?)")
 		args = append(args, f.Port, f.Port, f.Port, f.Port)
 	}
 	if pStr := strings.TrimSpace(f.Proto); pStr != "" {
 		pNum, err := parseProtoFilter(pStr)
 		if err != nil {
-			return "", nil, err
+			return "", nil, fmt.Errorf("%w: %v", ErrInvalidFilter, err)
 		}
 		clauses = append(clauses, "proto = ?")
 		args = append(args, pNum)
 	}
 	if ipFilter := strings.TrimSpace(f.IP); ipFilter != "" {
+		if src.rollup {
+			return "", nil, errors.New("IP filter is not available on the rollup table")
+		}
 		startIP, endIP, isRange, err := parseIPOrCIDRRange(ipFilter)
 		if err != nil {
-			return "", nil, err
+			return "", nil, fmt.Errorf("%w: %v", ErrInvalidFilter, err)
 		}
 		if isRange {
 			clauses = append(clauses, "((src_ip >= ? AND src_ip <= ?) OR (dst_ip >= ? AND dst_ip <= ?) OR (post_nat_src_ip >= ? AND post_nat_src_ip <= ?) OR (post_nat_dst_ip >= ? AND post_nat_dst_ip <= ?))")

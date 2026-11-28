@@ -2,6 +2,7 @@ package model
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -132,17 +133,39 @@ func FormatTCPFlags(flags uint8) string {
 	return strings.Join(parts, "|")
 }
 
+const (
+	rdnsPositiveTTL   = 15 * time.Minute
+	rdnsNegativeTTL   = time.Minute
+	rdnsLookupTimeout = 3 * time.Second
+	rdnsMaxEntries    = 4096
+	rdnsMaxInFlight   = 4
+)
+
 // HostResolver maps exporter IP addresses to human-readable host identifiers.
+//
+// Resolve never blocks: reverse DNS runs in the background with bounded
+// concurrency and a bounded cache, so an unknown or spoofed source address
+// cannot stall the caller.
 type HostResolver struct {
-	mu       sync.RWMutex
+	mu        sync.RWMutex
 	overrides map[string]string
-	rdns     bool
-	cache    map[string]cachedHost
+	rdns      bool
+	cache     map[string]cachedHost
+	inFlight  chan struct{}
+	lookup    func(ctx context.Context, addr string) ([]string, error)
 }
 
 type cachedHost struct {
-	name      string
+	name      string // empty until a PTR lookup has succeeded
 	expiresAt time.Time
+	pending   bool
+}
+
+func (c cachedHost) display(ipStr string) string {
+	if c.name != "" {
+		return c.name
+	}
+	return ipStr
 }
 
 // NewHostResolver creates a HostResolver from comma-separated ip=name overrides and an optional hosts file.
@@ -151,6 +174,8 @@ func NewHostResolver(inlineMap string, hostsFile string, enableRDNS bool) (*Host
 		overrides: make(map[string]string),
 		rdns:      enableRDNS,
 		cache:     make(map[string]cachedHost),
+		inFlight:  make(chan struct{}, rdnsMaxInFlight),
+		lookup:    net.DefaultResolver.LookupAddr,
 	}
 
 	if inlineMap != "" {
@@ -202,7 +227,11 @@ func NewHostResolver(inlineMap string, hostsFile string, enableRDNS bool) (*Host
 	return hr, nil
 }
 
-// Resolve returns the mapped hostname for an exporter IP, falling back to rDNS (if enabled) or the IP string.
+// Resolve returns the mapped hostname for an exporter IP, falling back to a
+// cached reverse DNS name (if enabled) or the IP string. It returns
+// immediately: on a cache miss it starts a background lookup and answers with
+// the IP until the name is known. Once a name has been learned it is kept even
+// if a later refresh fails, so an exporter does not flip between labels.
 func (hr *HostResolver) Resolve(ip net.IP) string {
 	ipStr := DisplayIP(ip)
 	if ipStr == "" && ip != nil {
@@ -213,32 +242,95 @@ func (hr *HostResolver) Resolve(ip net.IP) string {
 	}
 
 	hr.mu.RLock()
-	if name, ok := hr.overrides[ipStr]; ok {
-		hr.mu.RUnlock()
-		return name
-	}
-	if !hr.rdns {
-		hr.mu.RUnlock()
-		return ipStr
-	}
-	if cached, ok := hr.cache[ipStr]; ok && time.Now().Before(cached.expiresAt) {
-		hr.mu.RUnlock()
-		return cached.name
-	}
+	name, overridden := hr.overrides[ipStr]
+	entry, cached := hr.cache[ipStr]
 	hr.mu.RUnlock()
 
-	resolved := ipStr
-	names, err := net.LookupAddr(ipStr)
+	if overridden {
+		return name
+	}
+	if !hr.rdns || ipStr == "" {
+		return ipStr
+	}
+
+	now := time.Now()
+	if cached && (entry.pending || now.Before(entry.expiresAt)) {
+		return entry.display(ipStr)
+	}
+	return hr.refresh(ipStr, now)
+}
+
+// refresh starts a background PTR lookup for ipStr unless one is already
+// running, the cache is full, or too many lookups are in flight.
+func (hr *HostResolver) refresh(ipStr string, now time.Time) string {
+	hr.mu.Lock()
+	entry, cached := hr.cache[ipStr]
+	if cached && (entry.pending || now.Before(entry.expiresAt)) {
+		hr.mu.Unlock()
+		return entry.display(ipStr)
+	}
+	if !cached && len(hr.cache) >= rdnsMaxEntries {
+		hr.evictExpiredLocked(now)
+		if len(hr.cache) >= rdnsMaxEntries {
+			hr.mu.Unlock()
+			return ipStr
+		}
+	}
+	select {
+	case hr.inFlight <- struct{}{}:
+	default:
+		// Lookup slots are busy; a later packet will try again.
+		hr.mu.Unlock()
+		return entry.display(ipStr)
+	}
+	entry.pending = true
+	hr.cache[ipStr] = entry
+	hr.mu.Unlock()
+
+	go hr.lookupAsync(ipStr)
+	return entry.display(ipStr)
+}
+
+func (hr *HostResolver) lookupAsync(ipStr string) {
+	defer func() { <-hr.inFlight }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), rdnsLookupTimeout)
+	names, err := hr.lookup(ctx, ipStr)
+	cancel()
+
+	resolved := ""
 	if err == nil && len(names) > 0 {
 		resolved = strings.TrimSuffix(names[0], ".")
 	}
 
 	hr.mu.Lock()
-	hr.cache[ipStr] = cachedHost{
-		name:      resolved,
-		expiresAt: time.Now().Add(15 * time.Minute),
+	entry := hr.cache[ipStr]
+	entry.pending = false
+	if resolved != "" {
+		entry.name = resolved
+		entry.expiresAt = time.Now().Add(rdnsPositiveTTL)
+	} else {
+		// Keep any previously learned name and retry sooner.
+		entry.expiresAt = time.Now().Add(rdnsNegativeTTL)
 	}
+	hr.cache[ipStr] = entry
 	hr.mu.Unlock()
+}
 
-	return resolved
+// evictExpiredLocked frees cache slots, dropping expired entries that never
+// resolved before expired entries that hold a name.
+func (hr *HostResolver) evictExpiredLocked(now time.Time) {
+	for _, namedToo := range []bool{false, true} {
+		for k, e := range hr.cache {
+			if e.pending || now.Before(e.expiresAt) {
+				continue
+			}
+			if e.name == "" || namedToo {
+				delete(hr.cache, k)
+			}
+		}
+		if len(hr.cache) < rdnsMaxEntries {
+			return
+		}
+	}
 }

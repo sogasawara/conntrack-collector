@@ -5,15 +5,59 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"conntrack-collector/internal/model"
 )
 
+const (
+	// DefaultMaxFlowAge is how far in the past an exporter's flow end time may
+	// be, relative to when the packet was received, before it is treated as
+	// clock skew.
+	DefaultMaxFlowAge = 24 * time.Hour
+	// DefaultMaxFutureSkew is how far in the future a flow end time may be.
+	DefaultMaxFutureSkew = 5 * time.Minute
+	// DefaultTemplateTTL is how long a template survives without being
+	// announced again or used by a data record.
+	DefaultTemplateTTL = time.Hour
+
+	maxTemplateFields       = 256
+	maxTemplatesPerExporter = 1024
+	maxTemplatesTotal       = 16384
+	maxSamplersTotal        = 8192
+	maxSamplingRate         = 1 << 20
+	maxFlowDuration         = 10 * 365 * 24 * time.Hour
+	sweepInterval           = time.Minute
+)
+
+// Options tunes how the decoder treats exporter-supplied data.
+type Options struct {
+	MaxFlowAge     time.Duration // zero means DefaultMaxFlowAge
+	MaxFutureSkew  time.Duration // zero means DefaultMaxFutureSkew
+	TemplateTTL    time.Duration // zero means DefaultTemplateTTL
+	IgnoreSampling bool          // leave packet/byte counters unscaled
+}
+
+// Stats is a snapshot of decoder counters.
+type Stats struct {
+	Templates         int    // templates currently cached
+	TemplatesRejected uint64 // templates refused by size or count limits
+	MissingTemplate   uint64 // data sets skipped because no template was known
+	TimestampsClamped uint64 // flows whose times were outside the accepted window
+}
+
+// sessionKey scopes templates and sampler state to one transport session and
+// observation domain, as RFC 7011 requires.
+type sessionKey struct {
+	exporterIP   string
+	exporterPort uint16
+	protoVer     string
+	domainID     uint32
+}
+
 type templateKey struct {
-	exporterIP string
-	protoVer   string
-	domainID   uint32
+	session    sessionKey
 	templateID uint16
 }
 
@@ -21,53 +65,129 @@ type templateField struct {
 	enterprise uint32
 	fieldType  uint16
 	length     uint16
+	scope      bool // scope field of an options template
 }
 
 type templateDef struct {
-	fields    []templateField
-	minLen    int
-	updatedAt time.Time
+	fields   []templateField
+	minLen   int
+	options  bool
+	lastSeen time.Time
+}
+
+type samplerKey struct {
+	session   sessionKey
+	samplerID uint32
+}
+
+type samplerState struct {
+	rate     uint64
+	lastSeen time.Time
 }
 
 // Decoder decodes NetFlow v5, NetFlow v9, and IPFIX (v10) UDP packets while caching templates per exporter.
 type Decoder struct {
-	resolver  *model.HostResolver
-	mu        sync.RWMutex
-	templates map[templateKey]templateDef
+	resolver *model.HostResolver
+	opts     Options
+
+	mu          sync.Mutex
+	templates   map[templateKey]templateDef
+	perExporter map[string]int
+	samplers    map[samplerKey]samplerState
+	lastSweep   time.Time
+
+	templatesRejected atomic.Uint64
+	missingTemplate   atomic.Uint64
+	timestampsClamped atomic.Uint64
 }
 
-// New creates a new multi-protocol NetFlow/IPFIX Decoder.
+// New creates a new multi-protocol NetFlow/IPFIX Decoder with default options.
 func New(resolver *model.HostResolver) *Decoder {
+	return NewWithOptions(resolver, Options{})
+}
+
+// NewWithOptions creates a Decoder with explicit options.
+func NewWithOptions(resolver *model.HostResolver, opts Options) *Decoder {
+	if opts.MaxFlowAge <= 0 {
+		opts.MaxFlowAge = DefaultMaxFlowAge
+	}
+	if opts.MaxFutureSkew <= 0 {
+		opts.MaxFutureSkew = DefaultMaxFutureSkew
+	}
+	if opts.TemplateTTL <= 0 {
+		opts.TemplateTTL = DefaultTemplateTTL
+	}
 	return &Decoder{
-		resolver:  resolver,
-		templates: make(map[templateKey]templateDef),
+		resolver:    resolver,
+		opts:        opts,
+		templates:   make(map[templateKey]templateDef),
+		perExporter: make(map[string]int),
+		samplers:    make(map[samplerKey]samplerState),
+	}
+}
+
+// Stats returns a snapshot of decoder counters.
+func (d *Decoder) Stats() Stats {
+	d.mu.Lock()
+	n := len(d.templates)
+	d.mu.Unlock()
+	return Stats{
+		Templates:         n,
+		TemplatesRejected: d.templatesRejected.Load(),
+		MissingTemplate:   d.missingTemplate.Load(),
+		TimestampsClamped: d.timestampsClamped.Load(),
 	}
 }
 
 // DecodePacket inspects the version header and parses all flow records inside a UDP datagram.
-func (d *Decoder) DecodePacket(exporterIP net.IP, pkt []byte, receivedAt time.Time) ([]model.Flow, error) {
+// It does not retain pkt.
+func (d *Decoder) DecodePacket(src *net.UDPAddr, pkt []byte, receivedAt time.Time) ([]model.Flow, error) {
+	if src == nil {
+		return nil, fmt.Errorf("missing source address")
+	}
 	if len(pkt) < 2 {
 		return nil, fmt.Errorf("packet too short (%d bytes)", len(pkt))
 	}
 
-	normExporter := model.NormalizeIPv6(exporterIP)
-	host := d.resolver.Resolve(normExporter)
-	version := binary.BigEndian.Uint16(pkt[0:2])
+	receivedAt = receivedAt.UTC()
+	exporterIP := model.NormalizeIPv6(src.IP)
+	session := sessionKey{
+		exporterIP:   exporterIP.String(),
+		exporterPort: uint16(src.Port),
+	}
 
-	switch version {
+	var flows []model.Flow
+	var err error
+	switch version := binary.BigEndian.Uint16(pkt[0:2]); version {
 	case 5:
-		return d.decodeNetFlowV5(normExporter, host, pkt, receivedAt)
+		session.protoVer = "nfv5"
+		flows, err = d.decodeNetFlowV5(exporterIP, pkt, receivedAt)
 	case 9:
-		return d.decodeNetFlowV9(normExporter, host, pkt, receivedAt)
+		session.protoVer = "nfv9"
+		flows, err = d.decodeNetFlowV9(exporterIP, session, pkt, receivedAt)
 	case 10:
-		return d.decodeIPFIX(normExporter, host, pkt, receivedAt)
+		session.protoVer = "ipfix"
+		flows, err = d.decodeIPFIX(exporterIP, session, pkt, receivedAt)
 	default:
 		return nil, fmt.Errorf("unsupported NetFlow/IPFIX version: %d", version)
 	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Resolve the host only for packets that produced flows, so junk
+	// datagrams cannot trigger name lookups.
+	if len(flows) > 0 {
+		host := d.resolver.Resolve(exporterIP)
+		for i := range flows {
+			flows[i].Host = host
+		}
+	}
+	return flows, nil
 }
 
 // decodeNetFlowV5 parses a NetFlow v5 header (24 bytes) and N x 48-byte flow records.
-func (d *Decoder) decodeNetFlowV5(exporterIP net.IP, host string, pkt []byte, receivedAt time.Time) ([]model.Flow, error) {
+func (d *Decoder) decodeNetFlowV5(exporterIP net.IP, pkt []byte, receivedAt time.Time) ([]model.Flow, error) {
 	if len(pkt) < 24 {
 		return nil, fmt.Errorf("nfv5 header too short: %d", len(pkt))
 	}
@@ -75,6 +195,8 @@ func (d *Decoder) decodeNetFlowV5(exporterIP net.IP, host string, pkt []byte, re
 	sysUptimeMs := binary.BigEndian.Uint32(pkt[4:8])
 	unixSecs := binary.BigEndian.Uint32(pkt[8:12])
 	unixNsecs := binary.BigEndian.Uint32(pkt[12:16])
+	// Low 14 bits of the last header word are the sampling interval.
+	samplingRate := uint64(binary.BigEndian.Uint16(pkt[22:24]) & 0x3fff)
 
 	expectedLen := 24 + count*48
 	if len(pkt) < expectedLen {
@@ -83,7 +205,7 @@ func (d *Decoder) decodeNetFlowV5(exporterIP net.IP, host string, pkt []byte, re
 
 	headerTime := time.Unix(int64(unixSecs), int64(unixNsecs)).UTC()
 	if unixSecs == 0 {
-		headerTime = receivedAt.UTC()
+		headerTime = receivedAt
 	}
 
 	flows := make([]model.Flow, 0, count)
@@ -109,18 +231,11 @@ func (d *Decoder) decodeNetFlowV5(exporterIP net.IP, host string, pkt []byte, re
 		srcAS := uint32(binary.BigEndian.Uint16(rec[40:42]))
 		dstAS := uint32(binary.BigEndian.Uint16(rec[42:44]))
 
-		flowStart := uptimeToTime(headerTime, sysUptimeMs, firstMs)
-		flowEnd := uptimeToTime(headerTime, sysUptimeMs, lastMs)
-		if flowEnd.Before(flowStart) {
-			flowEnd = flowStart
-		}
-
-		flows = append(flows, model.Flow{
-			ReceivedAt:      receivedAt.UTC(),
-			FlowStart:       flowStart,
-			FlowEnd:         flowEnd,
+		f := model.Flow{
+			ReceivedAt:      receivedAt,
+			FlowStart:       uptimeToTime(headerTime, sysUptimeMs, firstMs),
+			FlowEnd:         uptimeToTime(headerTime, sysUptimeMs, lastMs),
 			ExporterIP:      exporterIP,
-			Host:            host,
 			ProtocolVersion: "nfv5",
 			IPVersion:       4,
 			SrcIP:           srcIP,
@@ -139,27 +254,29 @@ func (d *Decoder) decodeNetFlowV5(exporterIP net.IP, host string, pkt []byte, re
 			SrcAS:           srcAS,
 			DstAS:           dstAS,
 			NextHop:         nextHop,
-		})
+		}
+		d.applySampling(&f, samplingRate)
+		d.normalizeTimes(&f, receivedAt)
+		flows = append(flows, f)
 	}
 
 	return flows, nil
 }
 
 // decodeNetFlowV9 parses NetFlow v9 FlowSets (Template FlowSet 0, Options Template 1, Data FlowSets >= 256).
-func (d *Decoder) decodeNetFlowV9(exporterIP net.IP, host string, pkt []byte, receivedAt time.Time) ([]model.Flow, error) {
+func (d *Decoder) decodeNetFlowV9(exporterIP net.IP, session sessionKey, pkt []byte, receivedAt time.Time) ([]model.Flow, error) {
 	if len(pkt) < 20 {
 		return nil, fmt.Errorf("nfv9 header too short: %d", len(pkt))
 	}
 	sysUptimeMs := binary.BigEndian.Uint32(pkt[4:8])
 	unixSecs := binary.BigEndian.Uint32(pkt[8:12])
-	sourceID := binary.BigEndian.Uint32(pkt[16:20])
+	session.domainID = binary.BigEndian.Uint32(pkt[16:20])
 
 	headerTime := time.Unix(int64(unixSecs), 0).UTC()
 	if unixSecs == 0 {
-		headerTime = receivedAt.UTC()
+		headerTime = receivedAt
 	}
 
-	exporterStr := exporterIP.String()
 	var flows []model.Flow
 
 	offset := 20
@@ -173,22 +290,11 @@ func (d *Decoder) decodeNetFlowV9(exporterIP net.IP, host string, pkt []byte, re
 
 		switch {
 		case flowSetID == 0:
-			d.parseV9Templates(exporterStr, sourceID, payload, receivedAt)
+			d.parseV9Templates(session, payload, receivedAt)
 		case flowSetID == 1:
-			// Options template FlowSet: skip cleanly for flow collection
+			d.parseV9OptionsTemplates(session, payload, receivedAt)
 		case flowSetID >= 256:
-			tmpl, ok := d.getTemplate(exporterStr, "nfv9", sourceID, flowSetID)
-			if ok && tmpl.minLen > 0 {
-				recOff := 0
-				for recOff+tmpl.minLen <= len(payload) {
-					f, nextOff, err := decodeTemplateRecord(tmpl, payload, recOff, false, exporterIP, host, "nfv9", sourceID, headerTime, sysUptimeMs, receivedAt)
-					if err != nil {
-						break
-					}
-					flows = append(flows, f)
-					recOff = nextOff
-				}
-			}
+			flows = d.decodeDataSet(flows, session, flowSetID, payload, false, exporterIP, headerTime, sysUptimeMs, receivedAt)
 		}
 
 		offset += flowSetLen
@@ -198,13 +304,13 @@ func (d *Decoder) decodeNetFlowV9(exporterIP net.IP, host string, pkt []byte, re
 }
 
 // decodeIPFIX parses IPFIX (NetFlow v10) Sets (Template Set 2, Options Template Set 3, Data Sets >= 256).
-func (d *Decoder) decodeIPFIX(exporterIP net.IP, host string, pkt []byte, receivedAt time.Time) ([]model.Flow, error) {
+func (d *Decoder) decodeIPFIX(exporterIP net.IP, session sessionKey, pkt []byte, receivedAt time.Time) ([]model.Flow, error) {
 	if len(pkt) < 16 {
 		return nil, fmt.Errorf("ipfix header too short: %d", len(pkt))
 	}
 	msgLen := int(binary.BigEndian.Uint16(pkt[2:4]))
 	exportTime := binary.BigEndian.Uint32(pkt[4:8])
-	domainID := binary.BigEndian.Uint32(pkt[12:16])
+	session.domainID = binary.BigEndian.Uint32(pkt[12:16])
 
 	if msgLen > len(pkt) {
 		msgLen = len(pkt)
@@ -212,10 +318,9 @@ func (d *Decoder) decodeIPFIX(exporterIP net.IP, host string, pkt []byte, receiv
 
 	headerTime := time.Unix(int64(exportTime), 0).UTC()
 	if exportTime == 0 {
-		headerTime = receivedAt.UTC()
+		headerTime = receivedAt
 	}
 
-	exporterStr := exporterIP.String()
 	var flows []model.Flow
 
 	offset := 16
@@ -229,22 +334,11 @@ func (d *Decoder) decodeIPFIX(exporterIP net.IP, host string, pkt []byte, receiv
 
 		switch {
 		case setID == 2:
-			d.parseIPFIXTemplates(exporterStr, domainID, payload, receivedAt)
+			d.parseIPFIXTemplates(session, payload, false, receivedAt)
 		case setID == 3:
-			// Options template set: skip cleanly
+			d.parseIPFIXTemplates(session, payload, true, receivedAt)
 		case setID >= 256:
-			tmpl, ok := d.getTemplate(exporterStr, "ipfix", domainID, setID)
-			if ok && tmpl.minLen > 0 {
-				recOff := 0
-				for recOff+tmpl.minLen <= len(payload) {
-					f, nextOff, err := decodeTemplateRecord(tmpl, payload, recOff, true, exporterIP, host, "ipfix", domainID, headerTime, 0, receivedAt)
-					if err != nil {
-						break
-					}
-					flows = append(flows, f)
-					recOff = nextOff
-				}
-			}
+			flows = d.decodeDataSet(flows, session, setID, payload, true, exporterIP, headerTime, 0, receivedAt)
 		}
 
 		offset += setLen
@@ -253,15 +347,69 @@ func (d *Decoder) decodeIPFIX(exporterIP net.IP, host string, pkt []byte, receiv
 	return flows, nil
 }
 
-func (d *Decoder) parseV9Templates(exporterStr string, sourceID uint32, payload []byte, now time.Time) {
+// decodeDataSet decodes every record of one data set, appending flow records
+// to flows and applying options records to the sampler table.
+func (d *Decoder) decodeDataSet(
+	flows []model.Flow,
+	session sessionKey,
+	templateID uint16,
+	payload []byte,
+	isIPFIX bool,
+	exporterIP net.IP,
+	headerTime time.Time,
+	sysUptimeMs uint32,
+	receivedAt time.Time,
+) []model.Flow {
+	tmpl, ok := d.getTemplate(templateKey{session: session, templateID: templateID}, receivedAt)
+	if !ok {
+		d.missingTemplate.Add(1)
+		return flows
+	}
+	if tmpl.minLen <= 0 {
+		return flows
+	}
+
+	recOff := 0
+	for recOff+tmpl.minLen <= len(payload) {
+		if tmpl.options {
+			nextOff, err := d.decodeOptionsRecord(tmpl, payload, recOff, isIPFIX, session, receivedAt)
+			if err != nil {
+				break
+			}
+			recOff = nextOff
+			continue
+		}
+
+		f, inlineRate, nextOff, err := decodeTemplateRecord(tmpl, payload, recOff, isIPFIX, exporterIP, session.protoVer, session.domainID, headerTime, sysUptimeMs, receivedAt)
+		if err != nil {
+			break
+		}
+		rate := inlineRate
+		if rate == 0 {
+			rate = d.samplingRate(session, f.SamplerID)
+		}
+		d.applySampling(&f, rate)
+		d.normalizeTimes(&f, receivedAt)
+		flows = append(flows, f)
+		recOff = nextOff
+	}
+	return flows
+}
+
+func (d *Decoder) parseV9Templates(session sessionKey, payload []byte, now time.Time) {
 	off := 0
 	for off+4 <= len(payload) {
 		templateID := binary.BigEndian.Uint16(payload[off : off+2])
 		fieldCount := int(binary.BigEndian.Uint16(payload[off+2 : off+4]))
 		off += 4
 
-		if fieldCount == 0 || off+fieldCount*4 > len(payload) {
+		if templateID < 256 || fieldCount == 0 || off+fieldCount*4 > len(payload) {
 			break
+		}
+		if fieldCount > maxTemplateFields {
+			d.templatesRejected.Add(1)
+			off += fieldCount * 4
+			continue
 		}
 		fields := make([]templateField, 0, fieldCount)
 		minLen := 0
@@ -273,15 +421,57 @@ func (d *Decoder) parseV9Templates(exporterStr string, sourceID uint32, payload 
 			minLen += int(fl)
 		}
 
-		d.setTemplate(exporterStr, "nfv9", sourceID, templateID, templateDef{
-			fields:    fields,
-			minLen:    minLen,
-			updatedAt: now,
-		})
+		d.setTemplate(templateKey{session: session, templateID: templateID}, templateDef{
+			fields: fields,
+			minLen: minLen,
+		}, now)
 	}
 }
 
-func (d *Decoder) parseIPFIXTemplates(exporterStr string, domainID uint32, payload []byte, now time.Time) {
+// parseV9OptionsTemplates parses a NetFlow v9 Options Template FlowSet. Scope
+// fields use their own type numbering, so they are marked and never
+// interpreted as information elements.
+func (d *Decoder) parseV9OptionsTemplates(session sessionKey, payload []byte, now time.Time) {
+	off := 0
+	for off+6 <= len(payload) {
+		templateID := binary.BigEndian.Uint16(payload[off : off+2])
+		scopeLen := int(binary.BigEndian.Uint16(payload[off+2 : off+4]))
+		optionLen := int(binary.BigEndian.Uint16(payload[off+4 : off+6]))
+		off += 6
+
+		if templateID < 256 || scopeLen%4 != 0 || optionLen%4 != 0 || off+scopeLen+optionLen > len(payload) {
+			break
+		}
+		scopeCount := scopeLen / 4
+		fieldCount := scopeCount + optionLen/4
+		if fieldCount == 0 {
+			break
+		}
+		if fieldCount > maxTemplateFields {
+			d.templatesRejected.Add(1)
+			off += scopeLen + optionLen
+			continue
+		}
+		fields := make([]templateField, 0, fieldCount)
+		minLen := 0
+		for i := 0; i < fieldCount; i++ {
+			ft := binary.BigEndian.Uint16(payload[off : off+2])
+			fl := binary.BigEndian.Uint16(payload[off+2 : off+4])
+			off += 4
+			fields = append(fields, templateField{fieldType: ft, length: fl, scope: i < scopeCount})
+			minLen += int(fl)
+		}
+
+		d.setTemplate(templateKey{session: session, templateID: templateID}, templateDef{
+			fields:  fields,
+			minLen:  minLen,
+			options: true,
+		}, now)
+	}
+}
+
+// parseIPFIXTemplates parses an IPFIX Template Set (ID 2) or Options Template Set (ID 3).
+func (d *Decoder) parseIPFIXTemplates(session sessionKey, payload []byte, options bool, now time.Time) {
 	off := 0
 	for off+4 <= len(payload) {
 		templateID := binary.BigEndian.Uint16(payload[off : off+2])
@@ -290,11 +480,32 @@ func (d *Decoder) parseIPFIXTemplates(exporterStr string, domainID uint32, paylo
 
 		// RFC 7011: fieldCount == 0 indicates template withdrawal
 		if fieldCount == 0 {
-			d.deleteTemplate(exporterStr, "ipfix", domainID, templateID)
+			d.deleteTemplate(templateKey{session: session, templateID: templateID})
 			continue
 		}
+		if templateID < 256 {
+			break
+		}
 
-		fields := make([]templateField, 0, fieldCount)
+		scopeCount := 0
+		if options {
+			if off+2 > len(payload) {
+				break
+			}
+			scopeCount = int(binary.BigEndian.Uint16(payload[off : off+2]))
+			off += 2
+			if scopeCount == 0 || scopeCount > fieldCount {
+				break
+			}
+		}
+
+		// Walk the specifiers even when the template is too large to keep, so
+		// that later templates in the set are still found.
+		keep := fieldCount <= maxTemplateFields
+		var fields []templateField
+		if keep {
+			fields = make([]templateField, 0, fieldCount)
+		}
 		minLen := 0
 		valid := true
 		for i := 0; i < fieldCount; i++ {
@@ -318,11 +529,14 @@ func (d *Decoder) parseIPFIXTemplates(exporterStr string, domainID uint32, paylo
 				off += 4
 			}
 
-			fields = append(fields, templateField{
-				enterprise: enterprise,
-				fieldType:  ft,
-				length:     fl,
-			})
+			if keep {
+				fields = append(fields, templateField{
+					enterprise: enterprise,
+					fieldType:  ft,
+					length:     fl,
+					scope:      i < scopeCount,
+				})
+			}
 			if fl == 0xffff {
 				minLen += 1
 			} else {
@@ -333,66 +547,242 @@ func (d *Decoder) parseIPFIXTemplates(exporterStr string, domainID uint32, paylo
 		if !valid {
 			break
 		}
+		if !keep {
+			d.templatesRejected.Add(1)
+			continue
+		}
 
-		d.setTemplate(exporterStr, "ipfix", domainID, templateID, templateDef{
-			fields:    fields,
-			minLen:    minLen,
-			updatedAt: now,
-		})
+		d.setTemplate(templateKey{session: session, templateID: templateID}, templateDef{
+			fields:  fields,
+			minLen:  minLen,
+			options: options,
+		}, now)
 	}
 }
 
-func (d *Decoder) setTemplate(exporterStr, protoVer string, domainID uint32, templateID uint16, def templateDef) {
+// setTemplate stores a template. Replacing a known template always succeeds;
+// a new one is refused once the per-exporter or global limit is reached.
+func (d *Decoder) setTemplate(key templateKey, def templateDef, now time.Time) {
+	def.lastSeen = now
+
 	d.mu.Lock()
-	d.templates[templateKey{
-		exporterIP: exporterStr,
-		protoVer:   protoVer,
-		domainID:   domainID,
-		templateID: templateID,
-	}] = def
+	defer d.mu.Unlock()
+
+	d.sweepLocked(now)
+	if _, exists := d.templates[key]; !exists {
+		if d.perExporter[key.session.exporterIP] >= maxTemplatesPerExporter || len(d.templates) >= maxTemplatesTotal {
+			d.templatesRejected.Add(1)
+			return
+		}
+		d.perExporter[key.session.exporterIP]++
+	}
+	d.templates[key] = def
+}
+
+func (d *Decoder) deleteTemplate(key templateKey) {
+	d.mu.Lock()
+	d.removeTemplateLocked(key)
 	d.mu.Unlock()
 }
 
-func (d *Decoder) deleteTemplate(exporterStr, protoVer string, domainID uint32, templateID uint16) {
-	d.mu.Lock()
-	delete(d.templates, templateKey{
-		exporterIP: exporterStr,
-		protoVer:   protoVer,
-		domainID:   domainID,
-		templateID: templateID,
-	})
-	d.mu.Unlock()
+func (d *Decoder) removeTemplateLocked(key templateKey) {
+	if _, exists := d.templates[key]; !exists {
+		return
+	}
+	delete(d.templates, key)
+	ip := key.session.exporterIP
+	if d.perExporter[ip] <= 1 {
+		delete(d.perExporter, ip)
+	} else {
+		d.perExporter[ip]--
+	}
 }
 
-func (d *Decoder) getTemplate(exporterStr, protoVer string, domainID uint32, templateID uint16) (templateDef, bool) {
-	d.mu.RLock()
-	def, ok := d.templates[templateKey{
-		exporterIP: exporterStr,
-		protoVer:   protoVer,
-		domainID:   domainID,
-		templateID: templateID,
-	}]
-	d.mu.RUnlock()
+// getTemplate returns a cached template and marks it as in use, so templates
+// that still describe live data are not expired.
+func (d *Decoder) getTemplate(key templateKey, now time.Time) (templateDef, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	def, ok := d.templates[key]
+	if ok && now.After(def.lastSeen) {
+		def.lastSeen = now
+		d.templates[key] = def
+	}
 	return def, ok
 }
 
+// sweepLocked drops templates and sampler state idle for longer than the TTL.
+// It runs at most once per sweepInterval.
+func (d *Decoder) sweepLocked(now time.Time) {
+	if now.Sub(d.lastSweep) < sweepInterval {
+		return
+	}
+	d.lastSweep = now
+	for key, def := range d.templates {
+		if now.Sub(def.lastSeen) > d.opts.TemplateTTL {
+			d.removeTemplateLocked(key)
+		}
+	}
+	for key, s := range d.samplers {
+		if now.Sub(s.lastSeen) > d.opts.TemplateTTL {
+			delete(d.samplers, key)
+		}
+	}
+}
+
+func (d *Decoder) setSampler(session sessionKey, samplerID uint32, rate uint64, now time.Time) {
+	key := samplerKey{session: session, samplerID: samplerID}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.sweepLocked(now)
+	if _, exists := d.samplers[key]; !exists && len(d.samplers) >= maxSamplersTotal {
+		return
+	}
+	d.samplers[key] = samplerState{rate: rate, lastSeen: now}
+}
+
+// samplingRate returns the rate announced for a sampler ID, falling back to
+// the session-wide rate (sampler ID 0). Zero means unknown.
+func (d *Decoder) samplingRate(session sessionKey, samplerID uint32) uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if len(d.samplers) == 0 {
+		return 0
+	}
+	if s, ok := d.samplers[samplerKey{session: session, samplerID: samplerID}]; ok {
+		return s.rate
+	}
+	if samplerID != 0 {
+		if s, ok := d.samplers[samplerKey{session: session}]; ok {
+			return s.rate
+		}
+	}
+	return 0
+}
+
+// applySampling scales counters of a 1-in-N sampled flow up to an estimate of
+// the real traffic.
+func (d *Decoder) applySampling(f *model.Flow, rate uint64) {
+	if d.opts.IgnoreSampling || rate <= 1 || rate > maxSamplingRate {
+		return
+	}
+	f.Packets *= rate
+	f.Bytes *= rate
+}
+
+// normalizeTimes keeps exporter-supplied timestamps inside a window around
+// the receive time. flow_end is the partition key and the column every query
+// filters on, so an exporter with a wrong clock must not be able to scatter
+// rows across arbitrary partitions or hide its flows from recent views.
+// A flow outside the window is moved to end at the receive time, keeping its
+// duration.
+func (d *Decoder) normalizeTimes(f *model.Flow, receivedAt time.Time) {
+	if f.FlowEnd.Before(f.FlowStart) {
+		f.FlowEnd = f.FlowStart
+	}
+	if f.FlowEnd.Before(receivedAt.Add(-d.opts.MaxFlowAge)) || f.FlowEnd.After(receivedAt.Add(d.opts.MaxFutureSkew)) {
+		duration := f.FlowEnd.Sub(f.FlowStart)
+		f.FlowEnd = receivedAt
+		f.FlowStart = receivedAt.Add(-duration)
+		d.timestampsClamped.Add(1)
+	}
+	if f.FlowEnd.Sub(f.FlowStart) > maxFlowDuration {
+		f.FlowStart = f.FlowEnd
+	}
+}
+
+// readField returns the bytes of the next field of a record and the offset
+// that follows it.
+func readField(tf templateField, payload []byte, offset int, isIPFIX bool) ([]byte, int, error) {
+	if isIPFIX && tf.length == 0xffff {
+		if offset >= len(payload) {
+			return nil, offset, fmt.Errorf("truncated varlen field")
+		}
+		l := int(payload[offset])
+		offset++
+		if l == 255 {
+			if offset+2 > len(payload) {
+				return nil, offset, fmt.Errorf("truncated varlen extended length")
+			}
+			l = int(binary.BigEndian.Uint16(payload[offset : offset+2]))
+			offset += 2
+		}
+		if offset+l > len(payload) {
+			return nil, offset, fmt.Errorf("truncated varlen payload")
+		}
+		return payload[offset : offset+l], offset + l, nil
+	}
+
+	l := int(tf.length)
+	if offset+l > len(payload) {
+		return nil, offset, fmt.Errorf("truncated field")
+	}
+	return payload[offset : offset+l], offset + l, nil
+}
+
+// decodeOptionsRecord reads one options data record and records any sampling
+// rate it announces.
+func (d *Decoder) decodeOptionsRecord(tmpl templateDef, payload []byte, offset int, isIPFIX bool, session sessionKey, now time.Time) (int, error) {
+	var samplerID uint32
+	var interval, packetInterval, packetSpace uint64
+
+	for _, tf := range tmpl.fields {
+		val, next, err := readField(tf, payload, offset, isIPFIX)
+		if err != nil {
+			return offset, err
+		}
+		offset = next
+
+		// NetFlow v9 scope fields are not information elements.
+		if tf.enterprise != 0 || (tf.scope && !isIPFIX) {
+			continue
+		}
+
+		switch tf.fieldType {
+		case 34, 50: // samplingInterval, samplerRandomInterval
+			if v := readUint(val); v > 0 {
+				interval = v
+			}
+		case 48, 302: // samplerId, selectorId
+			samplerID = uint32(readUint(val))
+		case 305: // samplingPacketInterval
+			packetInterval = readUint(val)
+		case 306: // samplingPacketSpace
+			packetSpace = readUint(val)
+		}
+	}
+
+	rate := interval
+	if rate == 0 && packetInterval > 0 {
+		rate = (packetInterval + packetSpace) / packetInterval
+	}
+	if rate >= 1 && rate <= maxSamplingRate {
+		d.setSampler(session, samplerID, rate, now)
+	}
+	return offset, nil
+}
+
+// decodeTemplateRecord decodes one flow record. It also returns the sampling
+// rate carried in the record itself, or zero if there is none.
 func decodeTemplateRecord(
 	tmpl templateDef,
 	payload []byte,
 	offset int,
 	isIPFIX bool,
 	exporterIP net.IP,
-	host string,
 	protoVer string,
 	domainID uint32,
 	headerTime time.Time,
 	sysUptimeMs uint32,
 	receivedAt time.Time,
-) (model.Flow, int, error) {
+) (model.Flow, uint64, int, error) {
 	f := model.Flow{
-		ReceivedAt:        receivedAt.UTC(),
+		ReceivedAt:        receivedAt,
 		ExporterIP:        exporterIP,
-		Host:              host,
 		ProtocolVersion:   protoVer,
 		ObservationDomain: domainID,
 		SrcIP:             net.IPv6zero,
@@ -406,46 +796,31 @@ func decodeTemplateRecord(
 	var firstSwitchedMs, lastSwitchedMs uint32
 	var hasFirstSwitched, hasLastSwitched bool
 	var postNATSrcSeen, postNATDstSeen bool
+	var inlineRate uint64
+
+	// Delta, egress and running-total counters can all be present in one
+	// record. They are collected separately and one is chosen afterwards, so
+	// the result does not depend on field order.
+	var deltaBytes, outBytes, totalBytes uint64
+	var deltaPackets, outPackets, totalPackets uint64
 
 	for _, tf := range tmpl.fields {
-		var val []byte
-		if isIPFIX && tf.length == 0xffff {
-			if offset >= len(payload) {
-				return f, offset, fmt.Errorf("truncated varlen field")
-			}
-			l := int(payload[offset])
-			offset++
-			if l == 255 {
-				if offset+2 > len(payload) {
-					return f, offset, fmt.Errorf("truncated varlen extended length")
-				}
-				l = int(binary.BigEndian.Uint16(payload[offset : offset+2]))
-				offset += 2
-			}
-			if offset+l > len(payload) {
-				return f, offset, fmt.Errorf("truncated varlen payload")
-			}
-			val = payload[offset : offset+l]
-			offset += l
-		} else {
-			l := int(tf.length)
-			if offset+l > len(payload) {
-				return f, offset, fmt.Errorf("truncated field")
-			}
-			val = payload[offset : offset+l]
-			offset += l
+		val, next, err := readField(tf, payload, offset, isIPFIX)
+		if err != nil {
+			return f, 0, offset, err
 		}
+		offset = next
 
-		// Enterprise IEs are preserved without breaking standard field parsing
+		// Enterprise IEs are skipped without breaking standard field parsing
 		if tf.enterprise != 0 {
 			continue
 		}
 
 		switch tf.fieldType {
 		case 1: // IN_BYTES / octetDeltaCount
-			f.Bytes += readUint(val)
+			deltaBytes += readUint(val)
 		case 2: // IN_PKTS / packetDeltaCount
-			f.Packets += readUint(val)
+			deltaPackets += readUint(val)
 		case 4: // PROTOCOL / protocolIdentifier
 			f.Proto = uint8(readUint(val))
 		case 5: // SRC_TOS / ipClassOfService
@@ -489,13 +864,9 @@ func decodeTemplateRecord(
 			firstSwitchedMs = uint32(readUint(val))
 			hasFirstSwitched = true
 		case 23: // OUT_BYTES (nfv9)
-			if f.Bytes == 0 {
-				f.Bytes = readUint(val)
-			}
+			outBytes += readUint(val)
 		case 24: // OUT_PKTS (nfv9)
-			if f.Packets == 0 {
-				f.Packets = readUint(val)
-			}
+			outPackets += readUint(val)
 		case 27: // IPV6_SRC_ADDR / sourceIPv6Address
 			if len(val) == 16 {
 				ip := make(net.IP, 16)
@@ -510,6 +881,10 @@ func decodeTemplateRecord(
 				f.DstIP = ip
 				f.IPVersion = 6
 			}
+		case 34, 50: // SAMPLING_INTERVAL / samplerRandomInterval carried in the record
+			if v := readUint(val); v > 0 {
+				inlineRate = v
+			}
 		case 48: // FLOW_SAMPLER_ID / samplerId
 			f.SamplerID = uint32(readUint(val))
 		case 60: // IP_PROTOCOL_VERSION / ipVersion
@@ -521,13 +896,9 @@ func decodeTemplateRecord(
 				f.NextHop = ip
 			}
 		case 85: // octetTotalCount
-			if f.Bytes == 0 {
-				f.Bytes = readUint(val)
-			}
+			totalBytes = readUint(val)
 		case 86: // packetTotalCount
-			if f.Packets == 0 {
-				f.Packets = readUint(val)
-			}
+			totalPackets = readUint(val)
 		case 150: // flowStartSeconds
 			sec := int64(readUint(val))
 			if sec > 0 {
@@ -583,13 +954,11 @@ func decodeTemplateRecord(
 		}
 	}
 
-	if f.IPVersion == 0 {
-		if f.SrcIP.To4() != nil {
-			f.IPVersion = 4
-		} else {
-			f.IPVersion = 6
-		}
-	}
+	// IPVersion stays 0 for records that carry no address and no ipVersion
+	// field, rather than guessing.
+
+	f.Bytes = firstNonZero(deltaBytes, outBytes, totalBytes)
+	f.Packets = firstNonZero(deltaPackets, outPackets, totalPackets)
 
 	if !hasStart {
 		if hasFirstSwitched && sysUptimeMs > 0 {
@@ -604,9 +973,6 @@ func decodeTemplateRecord(
 		} else {
 			f.FlowEnd = headerTime
 		}
-	}
-	if f.FlowEnd.Before(f.FlowStart) {
-		f.FlowEnd = f.FlowStart
 	}
 
 	// Determine whether actual NAT translation occurred
@@ -623,7 +989,18 @@ func decodeTemplateRecord(
 		f.HasNAT = true
 	}
 
-	return f, offset, nil
+	return f, inlineRate, offset, nil
+}
+
+// firstNonZero picks a counter in order of preference: the per-record delta,
+// then the egress delta, then the running total.
+func firstNonZero(vals ...uint64) uint64 {
+	for _, v := range vals {
+		if v != 0 {
+			return v
+		}
+	}
+	return 0
 }
 
 func uptimeToTime(headerTime time.Time, sysUptimeMs, eventUptimeMs uint32) time.Time {

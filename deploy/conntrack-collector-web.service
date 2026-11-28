@@ -5,11 +5,56 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Read by systemd as root before privileges are dropped, so this file can stay
+# root-only (0600).
 EnvironmentFile=/etc/conntrack-collector/clickhouse.env
-ExecStart=/usr/local/bin/conntrack-collector-web -listen :8090
+
+# web.json holds the listen address and the sign-in configuration (password
+# hash, OIDC client secret). systemd reads it as root and gives the service a
+# private copy, so it too can stay root-only (0600). The server will not start
+# without a sign-in method; see deploy/web.example.json.
+LoadCredential=web.json:/etc/conntrack-collector/web.json
+ExecStart=/usr/local/bin/conntrack-collector-web -config %d/web.json
+
+# To serve HTTPS, hand over the certificate (one PEM file: chain, then private
+# key) the same way by replacing the ExecStart line above with these two.
+# Credentials are copied when the service starts, so restart it after renewing
+# the certificate.
+#LoadCredential=server.pem:/etc/conntrack-collector/server.pem
+#ExecStart=/usr/local/bin/conntrack-collector-web -config %d/web.json -tls-cert %d/server.pem
+
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3s
 LimitNOFILE=65536
+
+# Network-facing service: run it unprivileged and sandboxed.
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

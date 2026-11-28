@@ -1,6 +1,7 @@
-CREATE DATABASE IF NOT EXISTS netflow;
+-- All objects are created in the database the connection selects (-ch-db).
+-- The database itself is created by store.OpenAndInit.
 
-CREATE TABLE IF NOT EXISTS netflow.flows
+CREATE TABLE IF NOT EXISTS flows
 (
     received_at       DateTime64(3, 'UTC'),
     flow_start        DateTime64(3, 'UTC'),
@@ -43,7 +44,7 @@ ORDER BY (host, flow_end, proto, src_ip, dst_ip)
 TTL toDateTime(flow_end) + INTERVAL 365 DAY DELETE
 SETTINGS index_granularity = 8192;
 
-CREATE TABLE IF NOT EXISTS netflow.flows_1m
+CREATE TABLE IF NOT EXISTS flows_1m
 (
     minute           DateTime('UTC'),
     host             LowCardinality(String),
@@ -63,8 +64,8 @@ PARTITION BY toYYYYMM(minute)
 ORDER BY (host, minute, proto, ip_version, src_ip, dst_ip, dst_port, has_nat, protocol_version)
 TTL minute + INTERVAL 365 DAY DELETE;
 
-CREATE MATERIALIZED VIEW IF NOT EXISTS netflow.flows_1m_mv
-TO netflow.flows_1m
+CREATE MATERIALIZED VIEW IF NOT EXISTS flows_1m_mv
+TO flows_1m
 AS SELECT
     toStartOfMinute(flow_end) AS minute,
     host,
@@ -78,7 +79,7 @@ AS SELECT
     sum(packets) AS packets,
     sum(bytes) AS bytes,
     count() AS flow_count
-FROM netflow.flows
+FROM flows
 GROUP BY
     minute,
     host,

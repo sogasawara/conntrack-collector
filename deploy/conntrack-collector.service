@@ -5,11 +5,46 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Both files are read by systemd as root before privileges are dropped, so
+# /etc/conntrack-collector and its files can stay root-only (0700/0600).
+# Create /etc/conntrack-collector/hosts.conf (copy deploy/hosts.example.conf
+# or leave empty) before starting.
 EnvironmentFile=/etc/conntrack-collector/clickhouse.env
-ExecStart=/usr/local/bin/conntrack-collector -listen :9995 -rcvbuf 8388608 -hosts-file /etc/conntrack-collector/hosts.conf
+LoadCredential=hosts.conf:/etc/conntrack-collector/hosts.conf
+ExecStart=/usr/local/bin/conntrack-collector -listen :9995 -rcvbuf 8388608 -hosts-file %d/hosts.conf
 Restart=always
 RestartSec=3s
 LimitNOFILE=65536
+
+# The collector parses untrusted UDP, so run it unprivileged and sandboxed.
+# -rcvbuf above is capped by the kernel at net.core.rmem_max; raise that
+# sysctl to at least the same value or the collector will log a warning.
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

@@ -29,27 +29,27 @@ func TestDecodeNetFlowV5(t *testing.T) {
 	binary.Write(buf, binary.BigEndian, uint16(0))
 
 	// Record (48 bytes)
-	buf.Write([]byte{192, 168, 1, 50})  // src
-	buf.Write([]byte{93, 184, 216, 34}) // dst
-	buf.Write([]byte{192, 168, 1, 1})   // nexthop
-	binary.Write(buf, binary.BigEndian, uint16(12))      // input ifindex
-	binary.Write(buf, binary.BigEndian, uint16(24))      // output ifindex
-	binary.Write(buf, binary.BigEndian, uint32(42))      // packets
-	binary.Write(buf, binary.BigEndian, uint32(12345))   // octets
-	binary.Write(buf, binary.BigEndian, uint32(8000))    // first (2s before sysUptime)
-	binary.Write(buf, binary.BigEndian, uint32(9500))    // last (0.5s before sysUptime)
-	binary.Write(buf, binary.BigEndian, uint16(51234))   // srcport
-	binary.Write(buf, binary.BigEndian, uint16(443))     // dstport
-	buf.WriteByte(0)                                     // pad1
-	buf.WriteByte(0x18)                                  // tcp_flags (PSH+ACK)
-	buf.WriteByte(6)                                     // proto TCP
-	buf.WriteByte(0)                                     // tos
-	binary.Write(buf, binary.BigEndian, uint16(65001))   // src_as
-	binary.Write(buf, binary.BigEndian, uint16(15133))   // dst_as
-	buf.Write([]byte{24, 24, 0, 0})                      // masks + pad2
+	buf.Write([]byte{192, 168, 1, 50})                 // src
+	buf.Write([]byte{93, 184, 216, 34})                // dst
+	buf.Write([]byte{192, 168, 1, 1})                  // nexthop
+	binary.Write(buf, binary.BigEndian, uint16(12))    // input ifindex
+	binary.Write(buf, binary.BigEndian, uint16(24))    // output ifindex
+	binary.Write(buf, binary.BigEndian, uint32(42))    // packets
+	binary.Write(buf, binary.BigEndian, uint32(12345)) // octets
+	binary.Write(buf, binary.BigEndian, uint32(8000))  // first (2s before sysUptime)
+	binary.Write(buf, binary.BigEndian, uint32(9500))  // last (0.5s before sysUptime)
+	binary.Write(buf, binary.BigEndian, uint16(51234)) // srcport
+	binary.Write(buf, binary.BigEndian, uint16(443))   // dstport
+	buf.WriteByte(0)                                   // pad1
+	buf.WriteByte(0x18)                                // tcp_flags (PSH+ACK)
+	buf.WriteByte(6)                                   // proto TCP
+	buf.WriteByte(0)                                   // tos
+	binary.Write(buf, binary.BigEndian, uint16(65001)) // src_as
+	binary.Write(buf, binary.BigEndian, uint16(15133)) // dst_as
+	buf.Write([]byte{24, 24, 0, 0})                    // masks + pad2
 
 	now := time.Unix(1700000001, 0).UTC()
-	flows, err := dec.DecodePacket(net.ParseIP("192.168.1.20"), buf.Bytes(), now)
+	flows, err := dec.DecodePacket(&net.UDPAddr{IP: net.ParseIP("192.168.1.20"), Port: 2055}, buf.Bytes(), now)
 	if err != nil {
 		t.Fatalf("DecodePacket v5 error: %v", err)
 	}
@@ -76,7 +76,7 @@ func TestDecodeNetFlowV5(t *testing.T) {
 
 func TestDecodeNetFlowV9(t *testing.T) {
 	dec := New(nil)
-	exporter := net.ParseIP("192.168.1.2")
+	exporter := &net.UDPAddr{IP: net.ParseIP("192.168.1.2"), Port: 2055}
 	now := time.Unix(1700000000, 0).UTC()
 
 	// Packet 1: Template FlowSet (ID 0), Template 256 (5 fields)
@@ -135,12 +135,12 @@ func TestDecodeNetFlowV9(t *testing.T) {
 func TestDecodeIPFIXWithNAT(t *testing.T) {
 	resolver, _ := model.NewHostResolver("192.168.1.1=edge-router", "", false)
 	dec := New(resolver)
-	exporter := net.ParseIP("192.168.1.1")
+	exporter := &net.UDPAddr{IP: net.ParseIP("192.168.1.1"), Port: 2055}
 	now := time.Unix(1700000000, 0).UTC()
 
 	// Template 256 matching conntrack-netflow IPv4 NAT layout (14 fields)
 	tBuf := new(bytes.Buffer)
-	binary.Write(tBuf, binary.BigEndian, uint16(10))         // IPFIX
+	binary.Write(tBuf, binary.BigEndian, uint16(10)) // IPFIX
 	binary.Write(tBuf, binary.BigEndian, uint16(16+4+4+14*4))
 	binary.Write(tBuf, binary.BigEndian, uint32(1700000000))
 	binary.Write(tBuf, binary.BigEndian, uint32(0))
@@ -174,12 +174,12 @@ func TestDecodeIPFIXWithNAT(t *testing.T) {
 	binary.Write(dBuf, binary.BigEndian, uint16(256))
 	binary.Write(dBuf, binary.BigEndian, uint16(64))
 
-	dBuf.Write([]byte{192, 168, 1, 100})  // pre-NAT src
-	dBuf.Write([]byte{1, 1, 1, 1})        // pre-NAT dst
+	dBuf.Write([]byte{192, 168, 1, 100}) // pre-NAT src
+	dBuf.Write([]byte{1, 1, 1, 1})       // pre-NAT dst
 	binary.Write(dBuf, binary.BigEndian, uint16(54000))
 	binary.Write(dBuf, binary.BigEndian, uint16(443))
-	dBuf.Write([]byte{203, 0, 113, 10})   // post-NAT src
-	dBuf.Write([]byte{1, 1, 1, 1})        // post-NAT dst
+	dBuf.Write([]byte{203, 0, 113, 10}) // post-NAT src
+	dBuf.Write([]byte{1, 1, 1, 1})      // post-NAT dst
 	binary.Write(dBuf, binary.BigEndian, uint16(61001))
 	binary.Write(dBuf, binary.BigEndian, uint16(443))
 	dBuf.WriteByte(6)    // TCP

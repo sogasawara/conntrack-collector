@@ -541,6 +541,7 @@
         <input type="checkbox" id="auto-refresh" checked> Auto-refresh (30s)
       </label>
       <button type="button" class="btn" id="refresh-btn">Refresh</button>
+      <button type="button" class="btn btn-ghost" id="logout-btn" title="Sign out" hidden>Sign Out</button>
     </div>
   </header>
 
@@ -762,22 +763,59 @@
       return params;
     }
 
-    async function refreshAll() {
-      const params = buildQueryParams();
-      try {
-        const [hostsRes, statsRes, flowsRes] = await Promise.all([
-          fetch(`/api/hosts?last=${encodeURIComponent(state.last === '15m' || state.last === '1h' ? '24h' : state.last)}`),
-          fetch(`/api/stats?${params.toString()}`),
-          fetch(`/api/flows?${params.toString()}&limit=150`)
-        ]);
-
-        if (hostsRes.ok) renderHosts(await hostsRes.json() || []);
-        if (statsRes.ok) renderStats(await statsRes.json());
-        if (flowsRes.ok) renderFlows(await flowsRes.json() || [], document.getElementById('flows-tbody'), false);
-        document.getElementById('status-text').textContent = `Updated ${new Date().toLocaleTimeString()}`;
-      } catch (err) {
-        document.getElementById('status-text').textContent = `Error: ${err.message}`;
+    // Fetch JSON, turning non-2xx answers into errors that carry the server's message.
+    async function fetchJSON(url, signal) {
+      const res = await fetch(url, { signal });
+      if (res.status === 401) {
+        // The session is missing or has expired.
+        window.location.href = '/login';
+        throw new Error('Signed out');
       }
+      // The server says whether sign-in is in force; only then is there a
+      // session to end.
+      if (res.headers.get('X-Auth-Enabled') === 'true') {
+        document.getElementById('logout-btn').hidden = false;
+      }
+      let body = null;
+      try { body = await res.json(); } catch (_) { /* not JSON */ }
+      if (!res.ok) throw new Error((body && body.error) || `HTTP ${res.status}`);
+      return body;
+    }
+
+    function setStatus(text, isError) {
+      const node = document.getElementById('status-text');
+      node.textContent = text;
+      node.style.color = isError ? 'var(--amber)' : '';
+    }
+
+    let refreshCtl = null;
+    let refreshing = false;
+
+    async function refreshAll() {
+      // A newer refresh replaces one still in flight, so a slow answer for an
+      // old filter can never overwrite the current view.
+      if (refreshCtl) refreshCtl.abort();
+      const ctl = refreshCtl = new AbortController();
+      refreshing = true;
+
+      const params = buildQueryParams();
+      const hostsLast = state.last === '15m' || state.last === '1h' ? '24h' : state.last;
+      const results = await Promise.allSettled([
+        fetchJSON(`/api/hosts?last=${encodeURIComponent(hostsLast)}`, ctl.signal),
+        fetchJSON(`/api/stats?${params.toString()}`, ctl.signal),
+        fetchJSON(`/api/flows?${params.toString()}&limit=150`, ctl.signal)
+      ]);
+      if (ctl.signal.aborted) return;
+      refreshing = false;
+
+      const [hosts, stats, flows] = results;
+      if (hosts.status === 'fulfilled') renderHosts(hosts.value || []);
+      if (stats.status === 'fulfilled') renderStats(stats.value);
+      if (flows.status === 'fulfilled') renderFlows(flows.value || [], document.getElementById('flows-tbody'), false);
+
+      const failed = results.find(r => r.status === 'rejected');
+      if (failed) setStatus(`Error: ${failed.reason.message}`, true);
+      else setStatus(`Updated ${new Date().toLocaleTimeString()}`, false);
     }
 
     function renderHosts(hosts) {
@@ -832,7 +870,7 @@
     function renderChart(series, bucketSecs) {
       const wrap = document.getElementById('chart-wrap');
       document.getElementById('chart-meta').textContent = `${series.length} buckets (${bucketSecs}s step)`;
-      if (!series.length) {
+      if (!series.some(p => p.flows > 0)) {
         wrap.replaceChildren(el('div', { style: 'padding: 60px; text-align: center; color: var(--text-muted);' }, 'No traffic in selected range'));
         return;
       }
@@ -841,16 +879,20 @@
       const h = 160;
       const pad = 12;
       const maxBytes = Math.max(...series.map(p => p.bytes), 1);
-      const barW = Math.max((w - pad * 2) / series.length - 2, 2);
+      const slotW = (w - pad * 2) / series.length;
+      const barW = Math.max(slotW - 2, Math.min(slotW, 1));
 
       const svgNS = 'http://www.w3.org/2000/svg';
       const svg = document.createElementNS(svgNS, 'svg');
       svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
       svg.setAttribute('preserveAspectRatio', 'none');
 
+      // The server sends every bucket in the range, so a bar's position is
+      // its time; buckets without traffic are left empty.
       series.forEach((pt, idx) => {
+        if (!pt.bytes) return;
         const barH = Math.max(((pt.bytes / maxBytes) * (h - pad * 2)), 2);
-        const x = pad + idx * ((w - pad * 2) / series.length);
+        const x = pad + idx * slotW;
         const y = h - pad - barH;
         const rect = document.createElementNS(svgNS, 'rect');
         rect.setAttribute('x', x.toFixed(1));
@@ -878,11 +920,7 @@
       for (const item of items.slice(0, 8)) {
         container.append(
           el('div', { className: 'list-row' },
-            el('button', {
-              type: 'button',
-              className: 'clickable mono',
-              onclick: () => openInspect('ip', item.ip)
-            }, item.ip),
+            ipNode(item.ip, 'clickable mono'),
             el('span', { className: 'mono', style: 'white-space: nowrap;' }, `${fmtBytes(item.bytes)} • ${item.flows}`)
           )
         );
@@ -910,23 +948,31 @@
       }
     }
 
-    function buildFlowPathNode(f) {
-      const srcBtn = el('button', { type: 'button', className: 'clickable', onclick: () => openInspect('ip', f.src_ip) }, f.src_ip);
-      const sportBtn = el('button', { type: 'button', className: 'clickable', onclick: () => openInspect('port', String(f.src_port)) }, String(f.src_port));
-      const dstBtn = el('button', { type: 'button', className: 'clickable', onclick: () => openInspect('ip', f.dst_ip) }, f.dst_ip);
-      const dportBtn = el('button', { type: 'button', className: 'clickable', onclick: () => openInspect('port', String(f.dst_port)) }, String(f.dst_port));
+    // An address or port that is absent (0 / empty) is shown as plain text:
+    // inspecting it would run an unfiltered query.
+    function ipNode(ip, className = 'clickable') {
+      if (!ip) return el('span', { style: 'color: var(--text-muted);' }, '(none)');
+      return el('button', { type: 'button', className, onclick: () => openInspect('ip', ip) }, ip);
+    }
 
+    function portNode(port) {
+      if (!port) return '0';
+      return el('button', { type: 'button', className: 'clickable', onclick: () => openInspect('port', String(port)) }, String(port));
+    }
+
+    function buildFlowPathNode(f) {
       const pill = el('div', { className: 'flow-path mono' });
       if (f.has_nat) {
         pill.append(el('span', { className: 'badge badge-nat' }, 'NAT'));
       }
-      pill.append(srcBtn, ':', sportBtn, ' ➔ ');
+      pill.append(ipNode(f.src_ip), ':', portNode(f.src_port), ' ➔ ');
       if (f.has_nat && f.post_nat_src_ip) {
-        const natSrcBtn = el('button', { type: 'button', className: 'clickable', onclick: () => openInspect('ip', f.post_nat_src_ip) }, f.post_nat_src_ip);
-        const natDstBtn = el('button', { type: 'button', className: 'clickable', onclick: () => openInspect('ip', f.post_nat_dst_ip || f.dst_ip) }, f.post_nat_dst_ip || f.dst_ip);
-        pill.append('[', natSrcBtn, `:${f.post_nat_src_port || f.src_port}`, ' → ', natDstBtn, `:${f.post_nat_dst_port || f.dst_port}`, '] ➔ ');
+        pill.append(
+          '[', ipNode(f.post_nat_src_ip), `:${f.post_nat_src_port || f.src_port}`,
+          ' → ', ipNode(f.post_nat_dst_ip || f.dst_ip), `:${f.post_nat_dst_port || f.dst_port}`, '] ➔ '
+        );
       }
-      pill.append(dstBtn, ':', dportBtn);
+      pill.append(ipNode(f.dst_ip), ':', portNode(f.dst_port));
       return pill;
     }
 
@@ -965,32 +1011,53 @@
       }
     }
 
+    let inspectCtl = null;
+
     async function openInspect(type, value) {
+      if (inspectCtl) inspectCtl.abort();
+      const ctl = inspectCtl = new AbortController();
+
       const title = document.getElementById('modal-title');
       title.textContent = type === 'ip' ? `Host / IP: ${value}` : `Port: ${value}`;
       document.getElementById('dlg-flows').textContent = '...';
       document.getElementById('dlg-bytes').textContent = '...';
       document.getElementById('dlg-nat').textContent = '...';
-      document.getElementById('dlg-tbody').replaceChildren();
-      dialogEl.showModal();
+      const tbody = document.getElementById('dlg-tbody');
+      tbody.replaceChildren();
+      if (!dialogEl.open) dialogEl.showModal();
 
       const overrides = type === 'ip' ? { ip: value } : { port: value };
       const params = buildQueryParams(overrides);
-      const [statsRes, flowsRes] = await Promise.all([
-        fetch(`/api/stats?${params.toString()}`),
-        fetch(`/api/flows?${params.toString()}&limit=200`)
+      const [stats, flows] = await Promise.allSettled([
+        fetchJSON(`/api/stats?${params.toString()}`, ctl.signal),
+        fetchJSON(`/api/flows?${params.toString()}&limit=200`, ctl.signal)
       ]);
+      if (ctl.signal.aborted) return;
 
-      if (statsRes.ok) {
-        const s = await statsRes.json();
+      if (stats.status === 'fulfilled') {
+        const s = stats.value;
         document.getElementById('dlg-flows').textContent = (s.total_flows || 0).toLocaleString();
         document.getElementById('dlg-bytes').textContent = fmtBytes(s.total_bytes || 0);
         document.getElementById('dlg-nat').textContent = (s.nat_flows || 0).toLocaleString();
+      } else {
+        for (const id of ['dlg-flows', 'dlg-bytes', 'dlg-nat']) document.getElementById(id).textContent = '--';
       }
-      if (flowsRes.ok) {
-        renderFlows(await flowsRes.json() || [], document.getElementById('dlg-tbody'), true);
+      if (flows.status === 'fulfilled') {
+        renderFlows(flows.value || [], tbody, true);
+      }
+      const failed = [stats, flows].find(r => r.status === 'rejected');
+      if (failed) {
+        const msg = el('tr', {}, el('td', { colspan: '6', style: 'text-align: center; color: var(--amber); padding: 24px;' }, `Error: ${failed.reason.message}`));
+        if (flows.status === 'fulfilled') tbody.prepend(msg);
+        else tbody.replaceChildren(msg);
       }
     }
+
+    // The close event arrives after close() returns, so the dialog may already
+    // have been reopened for another target; only cancel if it is still closed.
+    dialogEl.addEventListener('close', () => {
+      if (!dialogEl.open && inspectCtl) inspectCtl.abort();
+    });
 
     document.getElementById('time-pills').addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-last]');
@@ -1031,8 +1098,16 @@
 
     document.getElementById('refresh-btn').addEventListener('click', refreshAll);
 
+    document.getElementById('logout-btn').addEventListener('click', async () => {
+      try {
+        await fetch('/logout', { method: 'POST', headers: { 'Accept': 'application/json' } });
+      } finally {
+        window.location.href = '/login';
+      }
+    });
+
     setInterval(() => {
-      if (document.getElementById('auto-refresh').checked && !dialogEl.open) {
+      if (document.getElementById('auto-refresh').checked && !dialogEl.open && !refreshing) {
         refreshAll();
       }
     }, 30000);

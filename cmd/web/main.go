@@ -4,33 +4,113 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
+	"conntrack-collector/internal/auth"
+	"conntrack-collector/internal/model"
 	"conntrack-collector/internal/store"
 )
 
 //go:embed static/*
 var staticFS embed.FS
 
+// maxQueryWindow bounds how far back one request may look. Data is kept for
+// 365 days, so nothing older exists.
+const maxQueryWindow = 366 * 24 * time.Hour
+
+// flowStore is the part of the store the HTTP handlers need.
+type flowStore interface {
+	ListHosts(ctx context.Context, from, to time.Time) ([]store.HostSummary, error)
+	GetStats(ctx context.Context, f store.QueryFilter) (*store.StatsResponse, error)
+	QueryFlows(ctx context.Context, f store.QueryFilter) ([]model.Flow, error)
+}
+
 type webServer struct {
-	db *store.Store
+	db flowStore
 }
 
 func main() {
-	listenFlag := flag.String("listen", ":8090", "HTTP listen address:port")
+	configFlag := flag.String("config", DefaultConfigPath, "Path to JSON config file (listen address, TLS certificate, authentication)")
+	hashPasswordFlag := flag.Bool("hash-password", false, "Read password from stdin, print PBKDF2-SHA256 hash, and exit")
+	listenFlag := flag.String("listen", ":8090", "HTTP listen address:port (overrides config)")
+	tlsCertFlag := flag.String("tls-cert", "", "Path to HAProxy-style combined PEM file (certificate chain + private key); overrides config")
+	tlsReloadFlag := flag.Duration("tls-reload-interval", 30*time.Second, "How often to check tls-cert for changes on disk (overrides config)")
+	authUserFlag := flag.String("auth-user", "", "Override web UI username from config")
 	chAddrFlag := flag.String("ch-addr", envOrDefault("CLICKHOUSE_ADDR", "127.0.0.1:9000"), "ClickHouse native address (host:port)")
 	chDBFlag := flag.String("ch-db", envOrDefault("CLICKHOUSE_DB", "netflow"), "ClickHouse database")
 	chUserFlag := flag.String("ch-user", envOrDefault("CLICKHOUSE_USER", "netflow"), "ClickHouse username")
 	chPassFlag := flag.String("ch-pass", os.Getenv("CLICKHOUSE_PASSWORD"), "ClickHouse password (or CLICKHOUSE_PASSWORD env)")
 	flag.Parse()
+
+	if *hashPasswordFlag {
+		pw, err := auth.ReadPasswordFromInput(os.Stdin, os.Stderr)
+		if err != nil {
+			log.Fatalf("Failed to read password: %v", err)
+		}
+		hash, err := auth.HashPassword(pw)
+		if err != nil {
+			log.Fatalf("Failed to hash password: %v", err)
+		}
+		fmt.Println(hash)
+		return
+	}
+
+	// SIGHUP's default action terminates the process, and systemd counts that
+	// as a clean exit, so "systemctl reload" would silently stop a server that
+	// has no TLS certificate to reload. Ignore it here; the certificate watcher
+	// re-registers for SIGHUP when TLS is enabled.
+	signal.Ignore(syscall.SIGHUP)
+
+	explicitFlags := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+
+	cfg, err := LoadConfig(*configFlag, explicitFlags["config"])
+	if err != nil {
+		log.Fatalf("Failed to load config: %v", err)
+	}
+	if explicitFlags["listen"] {
+		cfg.Listen = *listenFlag
+	}
+	if explicitFlags["tls-cert"] {
+		cfg.TLSCert = *tlsCertFlag
+	}
+	if explicitFlags["tls-reload-interval"] {
+		cfg.TLSReloadInterval = tlsReloadFlag.String()
+	}
+	if explicitFlags["auth-user"] && *authUserFlag != "" {
+		cfg.Auth.Username = *authUserFlag
+	}
+
+	tlsReloadInterval, err := ParseDurationField("tls_reload_interval", cfg.TLSReloadInterval)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+
+	// Check the authentication setup before anything else, so a server that
+	// would be open by mistake never gets as far as listening.
+	loginHTML, err := staticFS.ReadFile("static/login.html")
+	if err != nil {
+		log.Fatalf("Failed to load embedded login page: %v", err)
+	}
+	tlsEnabled := cfg.TLSCert != ""
+	authMgr, err := auth.NewManager(cfg.Auth, tlsEnabled, loginHTML)
+	if err != nil {
+		log.Fatalf("Authentication configuration error: %v", err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	db, err := store.Open(ctx, store.Config{
@@ -47,20 +127,94 @@ func main() {
 
 	srv := &webServer{db: db}
 
+	httpServer := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           srv.routes(authMgr),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
+	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		<-sigCtx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		httpServer.Shutdown(shutdownCtx)
+	}()
+
+	var serveErr error
+	if tlsEnabled {
+		reloader, err := NewCertReloader(cfg.TLSCert)
+		if err != nil {
+			db.Close()
+			log.Fatalf("Failed to initialize TLS certificate %s: %v", cfg.TLSCert, err)
+		}
+		reloader.StartWatcher(tlsReloadInterval)
+		defer reloader.Stop()
+
+		httpServer.TLSConfig = reloader.TLSConfig()
+		ln, err := net.Listen("tcp", cfg.Listen)
+		if err != nil {
+			db.Close()
+			log.Fatalf("Failed to listen on %s: %v", cfg.Listen, err)
+		}
+		log.Printf("conntrack-collector-web listening on https://%s (ClickHouse: %s/%s, auto-reloading %s every %s)", cfg.Listen, *chAddrFlag, *chDBFlag, cfg.TLSCert, tlsReloadInterval)
+		serveErr = httpServer.ServeTLS(ln, "", "")
+	} else {
+		if authMgr.Enabled() {
+			log.Printf("[WARN] Web UI is serving over plain HTTP without TLS; consider configuring tls_cert for encrypted login and Secure cookies")
+		}
+		log.Printf("conntrack-collector-web listening on http://%s (ClickHouse: %s/%s)", cfg.Listen, *chAddrFlag, *chDBFlag)
+		serveErr = httpServer.ListenAndServe()
+	}
+	if !errors.Is(serveErr, http.ErrServerClosed) {
+		db.Close()
+		log.Fatalf("HTTP server failed: %v", serveErr)
+	}
+	// Serve returns as soon as shutdown starts; wait for in-flight requests
+	// to finish.
+	<-drained
+}
+
+// routes builds the HTTP handler. The API and the static UI sit behind
+// authMgr; the login, logout and SSO endpoints are served by it directly.
+func (s *webServer) routes(authMgr *auth.Manager) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/health", srv.handleHealth)
-	mux.HandleFunc("/api/hosts", srv.handleHosts)
-	mux.HandleFunc("/api/stats", srv.handleStats)
-	mux.HandleFunc("/api/flows", srv.handleFlows)
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/hosts", s.handleHosts)
+	mux.HandleFunc("GET /api/stats", s.handleStats)
+	mux.HandleFunc("GET /api/flows", s.handleFlows)
 
 	sub, err := fs.Sub(staticFS, "static")
 	if err != nil {
 		log.Fatalf("Failed to mount embedded static FS: %v", err)
 	}
 	mux.Handle("/", http.FileServer(http.FS(sub)))
+	return authMgr.Handler(mux)
+}
 
-	log.Printf("conntrack-collector-web listening on http://%s (ClickHouse: %s/%s)", *listenFlag, *chAddrFlag, *chDBFlag)
-	log.Fatal(http.ListenAndServe(*listenFlag, mux))
+// writeQueryError answers a failed store call. Filter mistakes are the
+// caller's and are reported as such; anything else is logged here and
+// answered generically, so database details are not sent to clients.
+func writeQueryError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, store.ErrInvalidFilter):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
+		// The client went away; nobody is listening for an answer.
+	case errors.Is(err, context.DeadlineExceeded):
+		log.Printf("[WARN] %s %s: query timed out", r.Method, r.URL.Path)
+		writeJSONError(w, http.StatusGatewayTimeout, "query timed out; try a shorter time range")
+	default:
+		log.Printf("[ERROR] %s %s: %v", r.Method, r.URL.Path, err)
+		writeJSONError(w, http.StatusInternalServerError, "query failed")
+	}
 }
 
 func (s *webServer) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -69,7 +223,8 @@ func (s *webServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 	hosts, err := s.db.ListHosts(ctx, time.Now().Add(-5*time.Minute), time.Now())
 	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
+		log.Printf("[WARN] health check failed: %v", err)
+		writeJSONError(w, http.StatusServiceUnavailable, "clickhouse unavailable")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -90,7 +245,7 @@ func (s *webServer) handleHosts(w http.ResponseWriter, r *http.Request) {
 
 	hosts, err := s.db.ListHosts(ctx, from, to)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeQueryError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, hosts)
@@ -108,7 +263,7 @@ func (s *webServer) handleStats(w http.ResponseWriter, r *http.Request) {
 
 	stats, err := s.db.GetStats(ctx, filter)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeQueryError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, stats)
@@ -126,7 +281,7 @@ func (s *webServer) handleFlows(w http.ResponseWriter, r *http.Request) {
 
 	flows, err := s.db.QueryFlows(ctx, filter)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeQueryError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, flows)
@@ -195,25 +350,48 @@ func parseQueryWindow(r *http.Request, defaultLast time.Duration) (time.Time, ti
 		if err != nil {
 			return time.Time{}, time.Time{}, fmt.Errorf("invalid 'from' timestamp: %w", err)
 		}
-		return f.UTC(), to, nil
+		from := f.UTC()
+		if from.After(to) {
+			return time.Time{}, time.Time{}, fmt.Errorf("'from' is after 'to'")
+		}
+		if to.Sub(from) > maxQueryWindow {
+			return time.Time{}, time.Time{}, fmt.Errorf("time range exceeds %d days", int(maxQueryWindow.Hours()/24))
+		}
+		return from, to, nil
 	}
 
-	lastStr := strings.TrimSpace(q.Get("last"))
-	if lastStr == "" {
-		return to.Add(-defaultLast), to, nil
-	}
-	if strings.HasSuffix(lastStr, "d") {
-		days, err := strconv.Atoi(strings.TrimSuffix(lastStr, "d"))
-		if err != nil || days <= 0 {
-			return time.Time{}, time.Time{}, fmt.Errorf("invalid 'last' duration %q", lastStr)
+	last := defaultLast
+	if lastStr := strings.TrimSpace(q.Get("last")); lastStr != "" {
+		d, err := parseLast(lastStr)
+		if err != nil {
+			return time.Time{}, time.Time{}, err
 		}
-		return to.Add(-time.Duration(days) * 24 * time.Hour), to, nil
+		last = d
 	}
-	d, err := time.ParseDuration(lastStr)
-	if err != nil || d <= 0 {
-		return time.Time{}, time.Time{}, fmt.Errorf("invalid 'last' duration %q", lastStr)
+	return to.Add(-last), to, nil
+}
+
+// parseLast parses a lookback such as 15m, 6h or 7d.
+func parseLast(s string) (time.Duration, error) {
+	var d time.Duration
+	if strings.HasSuffix(s, "d") {
+		days, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
+		// Bound days before multiplying so the duration cannot overflow.
+		if err != nil || days <= 0 || days > int(maxQueryWindow.Hours()/24) {
+			return 0, fmt.Errorf("invalid 'last' duration %q", s)
+		}
+		d = time.Duration(days) * 24 * time.Hour
+	} else {
+		var err error
+		d, err = time.ParseDuration(s)
+		if err != nil || d <= 0 {
+			return 0, fmt.Errorf("invalid 'last' duration %q", s)
+		}
 	}
-	return to.Add(-d), to, nil
+	if d > maxQueryWindow {
+		return 0, fmt.Errorf("'last' exceeds %d days", int(maxQueryWindow.Hours()/24))
+	}
+	return d, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
