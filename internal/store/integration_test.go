@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -263,6 +265,121 @@ func TestIntegrationStats(t *testing.T) {
 	st, err = s.GetStats(ctx, QueryFilter{From: base.Add(-48 * time.Hour), To: base.Add(-47 * time.Hour)})
 	if err != nil || st.TotalFlows != 0 || len(st.TimeSeries) != 61 {
 		t.Errorf("empty window: %+v err=%v", st, err)
+	}
+}
+
+// statsFingerprint reduces a StatsResponse to the parts that must be identical
+// whichever source answered, ignoring the order of equal-ranked top entries.
+func statsFingerprint(st *StatsResponse) string {
+	set := func(items []string) string {
+		sort.Strings(items)
+		return strings.Join(items, ",")
+	}
+	var versions, protos, srcs, dsts, ports, series []string
+	for _, v := range st.ByVersion {
+		versions = append(versions, fmt.Sprintf("%s:%d:%d", v.Name, v.Flows, v.Bytes))
+	}
+	for _, v := range st.ByProto {
+		protos = append(protos, fmt.Sprintf("%s:%d:%d", v.Name, v.Flows, v.Bytes))
+	}
+	for _, v := range st.TopSrcIPs {
+		srcs = append(srcs, fmt.Sprintf("%s:%d:%d", v.IP, v.Flows, v.Bytes))
+	}
+	for _, v := range st.TopDstIPs {
+		dsts = append(dsts, fmt.Sprintf("%s:%d:%d", v.IP, v.Flows, v.Bytes))
+	}
+	for _, v := range st.TopDstPorts {
+		ports = append(ports, fmt.Sprintf("%d/%s:%d:%d", v.Port, v.Proto, v.Flows, v.Bytes))
+	}
+	for _, b := range st.TimeSeries {
+		series = append(series, fmt.Sprintf("%d:%d:%d:%d", b.Timestamp.Unix(), b.Flows, b.Packets, b.Bytes))
+	}
+	return fmt.Sprintf("flows=%d packets=%d bytes=%d nat=%d\nversions=%s\nprotos=%s\nsrc=%s\ndst=%s\nports=%s\nseries=%s",
+		st.TotalFlows, st.TotalPackets, st.TotalBytes, st.NATFlows,
+		set(versions), set(protos), set(srcs), set(dsts), set(ports), strings.Join(series, ","))
+}
+
+// Windows that start or end mid-minute must count exactly the flows inside
+// them, and the rollup-backed answer must match the raw table's for the same
+// window. testFlows end 10s, 70s, 130s, 190s and 250s before base.
+func TestIntegrationStatsUnalignedWindows(t *testing.T) {
+	s, ctx := openTestStore(t)
+	base := time.Now().UTC().Truncate(time.Minute)
+	flows := testFlows(base)
+	// One more flow ending exactly on a minute boundary.
+	boundary := flows[1]
+	boundary.FlowEnd = base.Add(-60 * time.Second)
+	boundary.FlowStart = boundary.FlowEnd.Add(-time.Second)
+	boundary.SrcIP = ip("192.168.1.12")
+	boundary.Packets, boundary.Bytes = 3, 300
+	flows = append(flows, boundary)
+	if err := s.InsertFlows(ctx, flows); err != nil {
+		t.Fatalf("InsertFlows: %v", err)
+	}
+
+	ago := func(d time.Duration) time.Time { return base.Add(-d) }
+	for _, tc := range []struct {
+		name      string
+		from, to  time.Time
+		wantFlows uint64
+		wantBytes uint64
+	}{
+		// The start is mid-minute: the 70s flow shares that minute but ended
+		// before the window opened.
+		{"start mid-minute excludes earlier flow in that minute", ago(65 * time.Second), ago(5 * time.Second), 2, 1300},
+		// The end is mid-minute: the 10s flow shares that minute but ended
+		// after the window closed.
+		{"end mid-minute excludes later flow in that minute", ago(125 * time.Second), ago(15 * time.Second), 2, 2300},
+		{"both edges mid-minute across whole minutes", ago(200 * time.Second), ago(5 * time.Second), 5, 3900},
+		{"mid-minute start, aligned end includes boundary flow", ago(200 * time.Second), ago(60 * time.Second), 4, 2900},
+		{"aligned start includes boundary flow, mid-minute end", ago(60 * time.Second), ago(5 * time.Second), 2, 1300},
+		{"aligned on both sides", ago(120 * time.Second), ago(60 * time.Second), 2, 2300},
+		{"inside a single minute", ago(12 * time.Second), ago(8 * time.Second), 1, 1000},
+		{"inside a single minute, nothing there", ago(50 * time.Second), ago(40 * time.Second), 0, 0},
+		{"single instant on a boundary", ago(60 * time.Second), ago(60 * time.Second), 1, 300},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			window := QueryFilter{From: tc.from, To: tc.to}
+			if !statsSourceFor(window).rollup {
+				t.Fatal("unfiltered stats should use the rollup")
+			}
+			rollup, err := s.GetStats(ctx, window)
+			if err != nil {
+				t.Fatalf("GetStats (rollup): %v", err)
+			}
+			everything := window
+			everything.IP = "::/0"
+			raw, err := s.GetStats(ctx, everything)
+			if err != nil {
+				t.Fatalf("GetStats (raw): %v", err)
+			}
+			if rollup.TotalFlows != tc.wantFlows || rollup.TotalBytes != tc.wantBytes {
+				t.Errorf("rollup: flows=%d bytes=%d, want %d and %d", rollup.TotalFlows, rollup.TotalBytes, tc.wantFlows, tc.wantBytes)
+			}
+			if raw.TotalFlows != tc.wantFlows || raw.TotalBytes != tc.wantBytes {
+				t.Errorf("raw: flows=%d bytes=%d, want %d and %d", raw.TotalFlows, raw.TotalBytes, tc.wantFlows, tc.wantBytes)
+			}
+			if a, b := statsFingerprint(rollup), statsFingerprint(raw); a != b {
+				t.Errorf("rollup and raw disagree over the same window:\nrollup:\n%s\nraw:\n%s", a, b)
+			}
+			var seriesFlows uint64
+			for _, b := range rollup.TimeSeries {
+				seriesFlows += b.Flows
+			}
+			if seriesFlows != tc.wantFlows {
+				t.Errorf("time series sums to %d flows, want %d", seriesFlows, tc.wantFlows)
+			}
+		})
+	}
+
+	// Filters the rollup can answer apply to its raw edge minutes as well.
+	st, err := s.GetStats(ctx, QueryFilter{From: ago(200 * time.Second), To: ago(5 * time.Second), Host: "switch"})
+	if err != nil || st.TotalFlows != 1 || st.TotalBytes != 500 {
+		t.Errorf("host filter over an unaligned window: %+v err=%v", st, err)
+	}
+	st, err = s.GetStats(ctx, QueryFilter{From: ago(65 * time.Second), To: ago(5 * time.Second), NATOnly: true})
+	if err != nil || st.TotalFlows != 1 || st.NATFlows != 1 || st.TotalBytes != 1000 {
+		t.Errorf("NAT filter over an unaligned window: %+v err=%v", st, err)
 	}
 }
 

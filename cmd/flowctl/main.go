@@ -139,6 +139,9 @@ func parseTimeWindow(lastStr, fromStr, toStr string) (time.Time, time.Time, erro
 		if err != nil {
 			return time.Time{}, time.Time{}, err
 		}
+		if f.After(to) {
+			return time.Time{}, time.Time{}, fmt.Errorf("--from %s is after --to %s", fromStr, to.Format(time.RFC3339))
+		}
 		return f, to, nil
 	}
 

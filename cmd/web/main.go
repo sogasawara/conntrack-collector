@@ -42,6 +42,16 @@ type webServer struct {
 	db flowStore
 }
 
+// exitConfig is the exit status for a configuration the server refuses to run
+// with (EX_CONFIG in sysexits.h). The shipped systemd unit does not restart on
+// it, because retrying cannot help until the config file is edited.
+const exitConfig = 78
+
+func fatalConfig(format string, args ...any) {
+	log.Printf(format, args...)
+	os.Exit(exitConfig)
+}
+
 func main() {
 	configFlag := flag.String("config", DefaultConfigPath, "Path to JSON config file (listen address, TLS certificate, authentication)")
 	hashPasswordFlag := flag.Bool("hash-password", false, "Read password from stdin, print PBKDF2-SHA256 hash, and exit")
@@ -81,7 +91,7 @@ func main() {
 
 	cfg, err := LoadConfig(*configFlag, explicitFlags["config"])
 	if err != nil {
-		log.Fatalf("Failed to load config: %v", err)
+		fatalConfig("Failed to load config: %v", err)
 	}
 	if explicitFlags["listen"] {
 		cfg.Listen = *listenFlag
@@ -98,7 +108,7 @@ func main() {
 
 	tlsReloadInterval, err := ParseDurationField("tls_reload_interval", cfg.TLSReloadInterval)
 	if err != nil {
-		log.Fatalf("%v", err)
+		fatalConfig("%v", err)
 	}
 
 	// Check the authentication setup before anything else, so a server that
@@ -110,7 +120,7 @@ func main() {
 	tlsEnabled := cfg.TLSCert != ""
 	authMgr, err := auth.NewManager(cfg.Auth, tlsEnabled, loginHTML)
 	if err != nil {
-		log.Fatalf("Authentication configuration error: %v", err)
+		fatalConfig("Authentication configuration error: %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

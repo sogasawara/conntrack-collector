@@ -369,8 +369,17 @@ func (d *Decoder) decodeDataSet(
 		return flows
 	}
 
+	// payload includes any set padding (RFC 7011 section 3.3.1 / RFC 3954
+	// section 5.3). Both specs require padding to be shorter than the smallest
+	// allowable record, so for a compliant sender the loop condition alone
+	// never decodes padding. A sender whose records are shorter than its
+	// padding breaks that rule, so a short all-zero tail is treated as padding
+	// too rather than decoded into phantom all-zero records.
 	recOff := 0
 	for recOff+tmpl.minLen <= len(payload) {
+		if isSetPadding(payload[recOff:]) {
+			break
+		}
 		if tmpl.options {
 			nextOff, err := d.decodeOptionsRecord(tmpl, payload, recOff, isIPFIX, session, receivedAt)
 			if err != nil {
@@ -394,6 +403,26 @@ func (d *Decoder) decodeDataSet(
 		recOff = nextOff
 	}
 	return flows
+}
+
+// maxSetPadding is the longest padding a set can carry: sets are aligned to a
+// 4- or 8-octet boundary, so at most 7 octets are ever added.
+const maxSetPadding = 7
+
+// isSetPadding reports whether rest, the undecoded tail of a data set, is
+// alignment padding: no longer than an alignment gap and all zero octets. A
+// genuine record that matches would have every field zero and carry no
+// information, so nothing useful is lost by dropping it.
+func isSetPadding(rest []byte) bool {
+	if len(rest) > maxSetPadding {
+		return false
+	}
+	for _, b := range rest {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *Decoder) parseV9Templates(session sessionKey, payload []byte, now time.Time) {
@@ -604,6 +633,10 @@ func (d *Decoder) getTemplate(key templateKey, now time.Time) (templateDef, bool
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	// Sweep from here as well, so templates whose exporter went quiet still
+	// expire without waiting for some other exporter to announce a template.
+	d.sweepLocked(now)
+
 	def, ok := d.templates[key]
 	if ok && now.After(def.lastSeen) {
 		def.lastSeen = now
@@ -796,6 +829,11 @@ func decodeTemplateRecord(
 	var firstSwitchedMs, lastSwitchedMs uint32
 	var hasFirstSwitched, hasLastSwitched bool
 	var postNATSrcSeen, postNATDstSeen bool
+	// Address-family detection is recorded separately from any ipVersion IE so
+	// the result does not depend on field order and never contradicts the
+	// addresses actually present.
+	var hasV4Addr, hasV6Addr, hasDeclaredVer bool
+	var declaredVer uint8
 	var inlineRate uint64
 
 	// Delta, egress and running-total counters can all be present in one
@@ -832,9 +870,7 @@ func decodeTemplateRecord(
 		case 8: // IPV4_SRC_ADDR / sourceIPv4Address
 			if len(val) == 4 {
 				f.SrcIP = model.NormalizeIPv6(net.IPv4(val[0], val[1], val[2], val[3]))
-				if f.IPVersion == 0 {
-					f.IPVersion = 4
-				}
+				hasV4Addr = true
 			}
 		case 10: // INPUT_SNMP / ingressInterface
 			f.IngressIfIndex = uint32(readUint(val))
@@ -843,9 +879,7 @@ func decodeTemplateRecord(
 		case 12: // IPV4_DST_ADDR / destinationIPv4Address
 			if len(val) == 4 {
 				f.DstIP = model.NormalizeIPv6(net.IPv4(val[0], val[1], val[2], val[3]))
-				if f.IPVersion == 0 {
-					f.IPVersion = 4
-				}
+				hasV4Addr = true
 			}
 		case 14: // OUTPUT_SNMP / egressInterface
 			f.EgressIfIndex = uint32(readUint(val))
@@ -872,14 +906,14 @@ func decodeTemplateRecord(
 				ip := make(net.IP, 16)
 				copy(ip, val)
 				f.SrcIP = ip
-				f.IPVersion = 6
+				hasV6Addr = true
 			}
 		case 28: // IPV6_DST_ADDR / destinationIPv6Address
 			if len(val) == 16 {
 				ip := make(net.IP, 16)
 				copy(ip, val)
 				f.DstIP = ip
-				f.IPVersion = 6
+				hasV6Addr = true
 			}
 		case 34, 50: // SAMPLING_INTERVAL / samplerRandomInterval carried in the record
 			if v := readUint(val); v > 0 {
@@ -888,7 +922,10 @@ func decodeTemplateRecord(
 		case 48: // FLOW_SAMPLER_ID / samplerId
 			f.SamplerID = uint32(readUint(val))
 		case 60: // IP_PROTOCOL_VERSION / ipVersion
-			f.IPVersion = uint8(readUint(val))
+			if v := uint8(readUint(val)); v == 4 || v == 6 {
+				declaredVer = v
+				hasDeclaredVer = true
+			}
 		case 62: // IPV6_NEXT_HOP / ipNextHopIPv6Address
 			if len(val) == 16 {
 				ip := make(net.IP, 16)
@@ -954,8 +991,17 @@ func decodeTemplateRecord(
 		}
 	}
 
-	// IPVersion stays 0 for records that carry no address and no ipVersion
-	// field, rather than guessing.
+	// Addresses are authoritative for the IP version; an exporter-supplied
+	// ipVersion IE is only used when the record carries no address at all.
+	// IPVersion stays 0 for records with neither, rather than guessing.
+	switch {
+	case hasV6Addr:
+		f.IPVersion = 6
+	case hasV4Addr:
+		f.IPVersion = 4
+	case hasDeclaredVer:
+		f.IPVersion = declaredVer
+	}
 
 	f.Bytes = firstNonZero(deltaBytes, outBytes, totalBytes)
 	f.Packets = firstNonZero(deltaPackets, outPackets, totalPackets)
@@ -982,16 +1028,19 @@ func decodeTemplateRecord(
 	if isZeroIP(f.PostNATDstIP) {
 		f.PostNATDstIP = net.IPv6zero
 	}
-	if postNATSrcSeen && !isZeroIP(f.PostNATSrcIP) && !f.PostNATSrcIP.Equal(f.SrcIP) {
+	if postNATSrcSeen && !isZeroIP(f.PostNATSrcIP) && !isZeroIP(f.SrcIP) && !f.PostNATSrcIP.Equal(f.SrcIP) {
 		f.HasNAT = true
 	}
-	if postNATDstSeen && !isZeroIP(f.PostNATDstIP) && !f.PostNATDstIP.Equal(f.DstIP) {
+	if postNATDstSeen && !isZeroIP(f.PostNATDstIP) && !isZeroIP(f.DstIP) && !f.PostNATDstIP.Equal(f.DstIP) {
 		f.HasNAT = true
 	}
-	if f.PostNATSrcPort != 0 && f.PostNATSrcPort != f.SrcPort {
+	// A port difference only means PAT when both the pre- and post-NAT port
+	// were actually exported; otherwise SrcPort/DstPort defaults to 0 and
+	// every flow carrying a post-NAT port IE would look translated.
+	if f.PostNATSrcPort != 0 && f.SrcPort != 0 && f.PostNATSrcPort != f.SrcPort {
 		f.HasNAT = true
 	}
-	if f.PostNATDstPort != 0 && f.PostNATDstPort != f.DstPort {
+	if f.PostNATDstPort != 0 && f.DstPort != 0 && f.PostNATDstPort != f.DstPort {
 		f.HasNAT = true
 	}
 

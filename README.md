@@ -119,10 +119,10 @@ If you terminate TLS in a reverse proxy instead, the server cannot tell the conn
 
 ### 4. SSO (Google, Okta, any OIDC provider)
 
-`auth.oidc` implements the OpenID Connect Authorization Code flow with PKCE, using the provider's discovery document, `id_token` claim checks (`iss`, `aud`, `nonce`, `exp`) and the userinfo endpoint.
+`auth.oidc` implements the OpenID Connect Authorization Code flow with PKCE, using the provider's discovery document, `id_token` signature verification against the provider's published keys (`jwks_uri`; RS256/384/512, PS256/384/512 and ES256/384/512), `id_token` claim checks (`iss`, `aud`, `azp`, `nonce`, `exp`, `iat`, `nbf`) and the userinfo endpoint.
 
 - **`redirect_url` must be `https://`** for anything but localhost. Register `https://<host>:<port>/auth/oidc/callback` with the provider.
-- **The server needs outbound HTTPS** to the provider's discovery, token and userinfo endpoints.
+- **The server needs outbound HTTPS** to the provider's discovery, token, key set (`jwks_uri`) and userinfo endpoints.
 - **An allowlist is required.** At least one of `allowed_emails`, `allowed_domains` or `allowed_groups` must be set; otherwise any account at the provider could sign in, so the server refuses to start. Email and domain matches require `email_verified`.
 
 ```json
@@ -157,9 +157,9 @@ Explicit flags override the config file.
 - **Exporter clocks.** `flow_end` is the partition key and what every query filters on, so it is not taken on trust. A flow whose end time is more than `-max-flow-age` (default 24h) in the past or `-max-future-skew` (default 5m) ahead of the time it was received is moved to end at the receive time, keeping its duration. `timestamps_clamped` in the stats line counts these; a steadily rising value means an exporter's clock is wrong.
 - **ClickHouse outages.** A failed insert is kept and retried with backoff (1s doubling to 30s) for as long as ClickHouse is unreachable, holding up to `-max-pending` flows (default 100000). Past that, new flows are dropped and counted as `dropped`. A batch ClickHouse itself refuses five times is discarded and counted as `lost`. An insert that times out after the server has already applied it can be written twice when retried.
 - **Sampling.** Counters from sampled exporters are scaled by the sampling rate (NetFlow v5 header, v9/IPFIX options records, or a sampling interval carried in the flow record). Pass `-apply-sampling=false` to store the raw sampled counts.
-- **Host names.** Use `-hosts` or `-hosts-file` for stable names. Reverse DNS (`-rdns`) runs in the background and never delays packet processing; until a lookup finishes, flows from a new exporter are labelled with its IP address.
+- **Host names.** Use `-hosts` or `-hosts-file` for stable names; an entry whose address is not a valid IP is an error at startup. Reverse DNS (`-rdns`) runs in the background and never delays packet processing; until a lookup finishes, flows from a new exporter are labelled with its IP address.
 - **Templates.** Templates are scoped to the exporter's source address and port plus observation domain, limited to 1024 per exporter address, and expire after an hour without being re-announced or used. `templates_rejected` and `missing_template` in the stats line show limits being hit or data arriving before its template.
-- **Upgrading.** `-ch-db` is now honoured: tables are read and written in that database rather than always in `netflow`. If you ran with a different `-ch-db` before, your existing data is in `netflow`. The web UI now needs a sign-in method configured before it will start (see "Web UI Sign-In"), and the shipped systemd unit reads `/etc/conntrack-collector/web.json`.
+- **Upgrading.** `-ch-db` is now honoured: tables are read and written in that database rather than always in `netflow`. If you ran with a different `-ch-db` before, your existing data is in `netflow`. The web UI now needs a sign-in method configured before it will start (see "Web UI Sign-In"), and the shipped systemd unit reads `/etc/conntrack-collector/web.json`. That unit will not start until both `web.json` and `clickhouse.env` exist in `/etc/conntrack-collector` (the start fails once with an assertion message rather than retrying), and it does not restart after the server rejects its configuration (exit status 78), so fix the file and start it again. OIDC sign-in now verifies the `id_token` signature, so the provider's discovery document must publish a `jwks_uri`.
 
 ## Testing
 

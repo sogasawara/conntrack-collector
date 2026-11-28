@@ -55,7 +55,8 @@ func TestBuildFlowWhere(t *testing.T) {
 		t.Errorf("unexpected args: %v", args[:4])
 	}
 
-	// The rollup filters on its own time column, in whole minutes.
+	// buildFlowWhere is time-exact for any source; rollup-backed windows are
+	// built separately by buildRollupUnion.
 	where, args, err = buildFlowWhere(QueryFilter{From: from, To: to, Host: "router"}, rollupSource)
 	if err != nil {
 		t.Fatal(err)
@@ -63,8 +64,71 @@ func TestBuildFlowWhere(t *testing.T) {
 	if !strings.HasPrefix(where, "minute >= ? AND minute <= ?") {
 		t.Errorf("rollup WHERE = %s", where)
 	}
-	if got := args[0].(time.Time); !got.Equal(from.Truncate(time.Minute)) {
-		t.Errorf("rollup window starts at %s", got)
+	if got := args[0].(time.Time); !got.Equal(from) {
+		t.Errorf("time window was altered: %s", got)
+	}
+}
+
+func TestBuildRollupUnion(t *testing.T) {
+	aligned := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
+	mid := aligned.Add(45 * time.Second)
+
+	cases := []struct {
+		name       string
+		from, to   time.Time
+		wantRollup int
+		wantRaw    int
+	}{
+		// The closing edge always comes from the raw table, because the window
+		// includes flows ending exactly at to.
+		{"minute aligned", aligned, aligned.Add(time.Hour), 1, 1},
+		{"partial both edges", mid, aligned.Add(time.Hour + 30*time.Second), 1, 2},
+		{"aligned start partial end", aligned, aligned.Add(10*time.Minute + 20*time.Second), 1, 1},
+		{"partial start aligned end", mid, aligned.Add(10 * time.Minute), 1, 2},
+		{"within one minute", mid, mid.Add(10 * time.Second), 0, 1},
+		{"one aligned minute", aligned, aligned.Add(time.Minute), 1, 1},
+		{"empty", aligned, aligned, 0, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			expr, args, err := buildRollupUnion(QueryFilter{From: tc.from, To: tc.to}, tc.from, tc.to)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(expr, "FROM flows_1m"); got != tc.wantRollup {
+				t.Errorf("rollup branches = %d, want %d: %s", got, tc.wantRollup, expr)
+			}
+			if got := strings.Count(expr, "FROM flows "); got != tc.wantRaw {
+				t.Errorf("raw branches = %d, want %d: %s", got, tc.wantRaw, expr)
+			}
+			if got := strings.Count(expr, "?"); got != len(args) {
+				t.Errorf("%d placeholders but %d args: %s", got, len(args), expr)
+			}
+		})
+	}
+
+	// Filters apply to every branch, and each branch carries their args.
+	expr, args, err := buildRollupUnion(QueryFilter{Host: "router", Proto: "tcp", NATOnly: true}, mid, aligned.Add(2*time.Hour+5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(expr, "host = ?"); got != 3 {
+		t.Errorf("host filter on %d branches, want 3: %s", got, expr)
+	}
+	if got := strings.Count(expr, "?"); got != len(args) {
+		t.Errorf("%d placeholders but %d args: %s", got, len(args), expr)
+	}
+
+	// The rollup path must reject filters only the raw table can answer.
+	if _, _, err := buildRollupUnion(QueryFilter{Port: 443}, mid, mid.Add(time.Hour)); err == nil {
+		t.Error("port filter accepted for the rollup union")
+	}
+
+	if got := ceilMinute(mid); !got.Equal(aligned.Add(time.Minute)) {
+		t.Errorf("ceilMinute(%s) = %s", mid, got)
+	}
+	if got := ceilMinute(aligned); !got.Equal(aligned) {
+		t.Errorf("ceilMinute(aligned minute) = %s", got)
 	}
 }
 

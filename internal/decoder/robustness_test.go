@@ -459,3 +459,156 @@ func FuzzDecodePacket(f *testing.F) {
 		}
 	})
 }
+
+func TestPostNATPortsDoNotImplyNATWithoutPreNATPorts(t *testing.T) {
+	src := udp("10.0.0.1", 2055)
+
+	// Post-NAT port present but the pre-NAT port IE absent (e.g. ICMP or a
+	// partial conntrack export): this must not be reported as NAT.
+	pkt := ipfixMsg(1,
+		set(2, tmpl(256, [2]uint16{8, 4}, [2]uint16{12, 4}, [2]uint16{227, 2})),
+		set(256, []byte{10, 0, 0, 1}, []byte{10, 0, 0, 2}, uint16(12345)),
+	)
+	flows, err := New(nil).DecodePacket(src, pkt, testNow)
+	if err != nil || len(flows) != 1 {
+		t.Fatalf("flows=%d err=%v", len(flows), err)
+	}
+	if flows[0].HasNAT {
+		t.Errorf("post-NAT port without a pre-NAT port must not imply NAT: %+v", flows[0])
+	}
+
+	// Both ports present and differing is a real PAT translation.
+	pkt2 := ipfixMsg(1,
+		set(2, tmpl(257, [2]uint16{8, 4}, [2]uint16{12, 4}, [2]uint16{7, 2}, [2]uint16{227, 2})),
+		set(257, []byte{10, 0, 0, 1}, []byte{10, 0, 0, 2}, uint16(50000), uint16(61000)),
+	)
+	flows, err = New(nil).DecodePacket(src, pkt2, testNow)
+	if err != nil || len(flows) != 1 {
+		t.Fatalf("flows=%d err=%v", len(flows), err)
+	}
+	if !flows[0].HasNAT {
+		t.Errorf("differing pre/post-NAT ports should be NAT: %+v", flows[0])
+	}
+}
+
+func TestIPVersionComesFromAddressesNotFieldOrder(t *testing.T) {
+	v6 := []byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	v4 := []byte{192, 168, 1, 1}
+
+	check := func(name string, pkt []byte, want uint8) {
+		t.Helper()
+		flows, err := New(nil).DecodePacket(udp("10.0.0.1", 2055), pkt, testNow)
+		if err != nil || len(flows) != 1 {
+			t.Fatalf("%s: flows=%d err=%v", name, len(flows), err)
+		}
+		if flows[0].IPVersion != want {
+			t.Errorf("%s: ip_version=%d, want %d", name, flows[0].IPVersion, want)
+		}
+	}
+
+	// An address IE wins over a contradictory ipVersion IE, whatever the order.
+	check("v6 addr then ipVersion=4",
+		ipfixMsg(1, set(2, tmpl(256, [2]uint16{27, 16}, [2]uint16{60, 1})), set(256, v6, uint8(4))), 6)
+	check("ipVersion=6 then v4 addr",
+		ipfixMsg(1, set(2, tmpl(256, [2]uint16{60, 1}, [2]uint16{8, 4})), set(256, uint8(6), v4)), 4)
+	check("v4 addr then ipVersion=0",
+		ipfixMsg(1, set(2, tmpl(256, [2]uint16{8, 4}, [2]uint16{60, 1})), set(256, v4, uint8(0))), 4)
+
+	// With no address, the declared version is used; a non-4/6 value is ignored.
+	check("ipVersion only",
+		ipfixMsg(1, set(2, tmpl(256, [2]uint16{60, 1})), set(256, uint8(6))), 6)
+	check("bogus ipVersion only",
+		ipfixMsg(1, set(2, tmpl(256, [2]uint16{60, 1})), set(256, uint8(7))), 0)
+}
+
+func TestCompliantSetPaddingIsIgnored(t *testing.T) {
+	src := udp("10.0.0.1", 2055)
+
+	// RFC 7011/3954 require padding to be shorter than the smallest record, so
+	// a 4-byte record set with 3 trailing pad bytes is one record.
+	pkt4 := ipfixMsg(1,
+		set(2, tmpl(256, [2]uint16{1, 4})),
+		set(256, uint32(1000), []byte{0, 0, 0}),
+	)
+	flows, _ := New(nil).DecodePacket(src, pkt4, testNow)
+	if len(flows) != 1 {
+		t.Fatalf("4-byte record + 3 pad: got %d flows, want 1", len(flows))
+	}
+
+	// A 2-byte record with 1 trailing pad byte is likewise one record.
+	pkt2 := ipfixMsg(1,
+		set(2, tmpl(257, [2]uint16{7, 2})),
+		set(257, uint16(443), uint8(0)),
+	)
+	flows, _ = New(nil).DecodePacket(src, pkt2, testNow)
+	if len(flows) != 1 {
+		t.Fatalf("2-byte record + 1 pad: got %d flows, want 1", len(flows))
+	}
+}
+
+func TestOverlongSetPaddingIsNotDecodedAsRecords(t *testing.T) {
+	src := udp("10.0.0.1", 2055)
+
+	// A non-compliant sender pads past its own record length: a 1-byte record
+	// with 3 pad bytes must stay one flow, not one real flow plus three
+	// all-zero ones.
+	ipfix := ipfixMsg(1,
+		set(2, tmpl(256, [2]uint16{4, 1})),
+		set(256, uint8(6), []byte{0, 0, 0}),
+	)
+	flows, _ := New(nil).DecodePacket(src, ipfix, testNow)
+	if len(flows) != 1 || flows[0].Proto != 6 {
+		t.Fatalf("IPFIX 1-byte record + 3 pad: got %d flows (%+v), want 1", len(flows), flows)
+	}
+
+	// The same for NetFlow v9: a 2-byte record padded to a 4-byte boundary.
+	v9 := v9Msg(1,
+		set(0, tmpl(256, [2]uint16{7, 2})),
+		set(256, uint16(443), []byte{0, 0}),
+	)
+	flows, _ = New(nil).DecodePacket(src, v9, testNow)
+	if len(flows) != 1 || flows[0].SrcPort != 443 {
+		t.Fatalf("v9 2-byte record + 2 pad: got %d flows (%+v), want 1", len(flows), flows)
+	}
+
+	// Non-zero trailing records are data, not padding, and are all kept.
+	data := ipfixMsg(1,
+		set(2, tmpl(256, [2]uint16{4, 1})),
+		set(256, uint8(6), uint8(17), uint8(1), uint8(6)),
+	)
+	flows, _ = New(nil).DecodePacket(src, data, testNow)
+	if len(flows) != 4 {
+		t.Fatalf("four 1-byte records: got %d flows, want 4", len(flows))
+	}
+
+	// Only the tail is examined: an all-zero record followed by real data is
+	// still a record.
+	mid := ipfixMsg(1,
+		set(2, tmpl(256, [2]uint16{1, 4})),
+		set(256, uint32(1000), uint32(0), uint32(5)),
+	)
+	flows, _ = New(nil).DecodePacket(src, mid, testNow)
+	if len(flows) != 3 {
+		t.Fatalf("zero record between two real ones: got %d flows, want 3", len(flows))
+	}
+}
+
+func TestIdleTemplateExpiresOnDataAlone(t *testing.T) {
+	dec := NewWithOptions(nil, Options{TemplateTTL: 10 * time.Minute})
+	src := udp("10.0.0.1", 2055)
+
+	dec.DecodePacket(src, ipfixMsg(1, set(2, append(tmpl(256, [2]uint16{1, 4}), tmpl(257, [2]uint16{1, 4})...))), testNow)
+
+	// Only data for template 256 arrives; no exporter announces a template
+	// again, so the data path has to do the sweeping.
+	later := testNow
+	for i := 0; i < 4; i++ {
+		later = later.Add(5 * time.Minute)
+		if flows, _ := dec.DecodePacket(src, ipfixMsg(1, set(256, uint32(9))), later); len(flows) != 1 {
+			t.Fatalf("template in use was lost after %v", later.Sub(testNow))
+		}
+	}
+	if got := dec.Stats().Templates; got != 1 {
+		t.Errorf("Templates = %d after the idle one's TTL, want 1", got)
+	}
+}

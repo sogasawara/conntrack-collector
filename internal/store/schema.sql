@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS flows
     host              LowCardinality(String),
     protocol_version  LowCardinality(String), -- ipfix, nfv9, nfv5
     observation_domain UInt32,
-    ip_version        UInt8,                  -- 4 or 6
+    ip_version        UInt8,                  -- 4 or 6, or 0 when the record carried no address
     src_ip            IPv6,
     dst_ip            IPv6,
     src_port          UInt16,
@@ -44,6 +44,10 @@ ORDER BY (host, flow_end, proto, src_ip, dst_ip)
 TTL toDateTime(flow_end) + INTERVAL 365 DAY DELETE
 SETTINGS index_granularity = 8192;
 
+-- Per-minute pre-aggregation for unfiltered statistics. It keeps src_ip,
+-- dst_ip and dst_port so the top-talker and top-port lists can be answered
+-- from it, which means it only shrinks where several flows in a minute share
+-- all three. It is a pre-aggregated copy, not a compact summary.
 CREATE TABLE IF NOT EXISTS flows_1m
 (
     minute           DateTime('UTC'),

@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,6 +59,51 @@ func TestResolveOverrides(t *testing.T) {
 	var nilResolver *HostResolver
 	if got := nilResolver.Resolve(net.ParseIP("10.0.0.1")); got != "10.0.0.1" {
 		t.Errorf("nil resolver returned %q", got)
+	}
+}
+
+func TestHostMappingsMustBeValid(t *testing.T) {
+	// A key that is not an IP address would never match an exporter, so it is
+	// reported instead of being stored as a dead entry.
+	for _, inline := range []string{
+		"router.example.com=router",
+		"192.168.1=router",
+		"192.168.1.1/24=router",
+		"=router",
+		"192.168.1.1=",
+		"192.168.1.1=router,bogus=switch",
+	} {
+		if _, err := NewHostResolver(inline, "", false); err == nil {
+			t.Errorf("inline mapping %q was accepted", inline)
+		}
+	}
+
+	hostsFile := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(hostsFile, []byte("# comment\n10.0.0.1 core\nnot-an-ip edge\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewHostResolver("", hostsFile, false)
+	if err == nil || !strings.Contains(err.Error(), "not-an-ip") {
+		t.Errorf("hosts file with an invalid address: err = %v", err)
+	}
+
+	// Every spelling of an address maps to the same exporter.
+	hr, err := NewHostResolver("::ffff:192.168.1.1=router, 2001:DB8::1 = v6gw", "", false)
+	if err != nil {
+		t.Fatalf("valid mappings rejected: %v", err)
+	}
+	if got := hr.Resolve(net.ParseIP("192.168.1.1")); got != "router" {
+		t.Errorf("IPv4-mapped key: Resolve = %q, want router", got)
+	}
+	if got := hr.Resolve(net.ParseIP("2001:db8::1")); got != "v6gw" {
+		t.Errorf("IPv6 key: Resolve = %q, want v6gw", got)
+	}
+}
+
+// The example file shipped as /etc/conntrack-collector/hosts.conf must load.
+func TestShippedHostsExampleLoads(t *testing.T) {
+	if _, err := NewHostResolver("", "../../deploy/hosts.example.conf", false); err != nil {
+		t.Errorf("deploy/hosts.example.conf: %v", err)
 	}
 }
 
@@ -172,6 +218,13 @@ func TestDisplayHelpers(t *testing.T) {
 	}
 	if got := FormatTCPFlags(0x12); got != "SYN|ACK" {
 		t.Errorf("FormatTCPFlags(0x12) = %q", got)
+	}
+	// Flags are listed in header bit order, lowest bit first.
+	if got := FormatTCPFlags(0x3f); got != "FIN|SYN|RST|PSH|ACK|URG" {
+		t.Errorf("FormatTCPFlags(0x3f) = %q", got)
+	}
+	if got := FormatTCPFlags(0x19); got != "FIN|PSH|ACK" {
+		t.Errorf("FormatTCPFlags(0x19) = %q", got)
 	}
 	if got := ProtoName(6) + "/" + ProtoName(200); got != "TCP/PROTO-200" {
 		t.Errorf("ProtoName = %q", got)

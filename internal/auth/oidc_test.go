@@ -76,6 +76,11 @@ func TestOIDCEndToEndPKCEAndAuthorization(t *testing.T) {
 	var lastChallenge string
 	var lastNonce string
 
+	// tokenSigner signs the id_tokens; publishedKeys is what the provider's
+	// JWKS endpoint serves. They differ only when a test makes them.
+	tokenSigner := newRSASigner(t, "key-1")
+	publishedKeys := []jsonWebKey{tokenSigner.jwk()}
+
 	providerMux := http.NewServeMux()
 	providerMux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(oidcDiscovery{
@@ -83,7 +88,11 @@ func TestOIDCEndToEndPKCEAndAuthorization(t *testing.T) {
 			AuthorizationEndpoint: providerSrv.URL + "/authorize",
 			TokenEndpoint:         providerSrv.URL + "/token",
 			UserinfoEndpoint:      providerSrv.URL + "/userinfo",
+			JWKSURI:               providerSrv.URL + "/jwks",
 		})
+	})
+	providerMux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(jwkSet{Keys: publishedKeys})
 	})
 	providerMux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
@@ -107,10 +116,11 @@ func TestOIDCEndToEndPKCEAndAuthorization(t *testing.T) {
 		if overrideNonce != "" {
 			nonce = overrideNonce
 		}
-		idTok := makeTestJWT(t, map[string]any{
+		idTok := tokenSigner.sign(t, "RS256", map[string]any{
 			"iss":   providerSrv.URL,
 			"aud":   "test-client",
 			"exp":   time.Now().Add(5 * time.Minute).Unix(),
+			"iat":   time.Now().Unix(),
 			"nonce": nonce,
 			"sub":   "user-123",
 			"email": currentEmail,
@@ -291,6 +301,37 @@ func TestOIDCEndToEndPKCEAndAuthorization(t *testing.T) {
 		}
 	}
 	userinfoSub = "user-123"
+
+	// 8. An id_token signed by a key the provider does not publish is rejected
+	// for an otherwise-authorized user, and no session is created.
+	jar4, _ := cookiejar.New(nil)
+	client.Jar = jar4
+	currentEmail = "bob@allowed-corp.com"
+	currentGroups = nil
+	publishedSigner := tokenSigner
+	tokenSigner = newRSASigner(t, "key-1")
+	cbResp = startAndCallback()
+	if cbResp.StatusCode != http.StatusFound || !strings.Contains(cbResp.Header.Get("Location"), "error=sso_error") {
+		t.Fatalf("expected forged signature rejection, got %d (%s)", cbResp.StatusCode, cbResp.Header.Get("Location"))
+	}
+	statsResp, err = client.Get(appSrv.URL + "/api/stats")
+	if err != nil {
+		t.Fatalf("GET /api/stats after forged token: %v", err)
+	}
+	statsResp.Body.Close()
+	if statsResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected no session after forged token, got %d", statsResp.StatusCode)
+	}
+	tokenSigner = publishedSigner
+
+	// 9. After the provider rotates its signing key, login keeps working
+	// without a restart.
+	tokenSigner = newRSASigner(t, "key-2")
+	publishedKeys = []jsonWebKey{tokenSigner.jwk()}
+	cbResp = startAndCallback()
+	if cbResp.StatusCode != http.StatusSeeOther || cbResp.Header.Get("Location") != "/" {
+		t.Fatalf("expected login to survive key rotation, got %d (%s)", cbResp.StatusCode, cbResp.Header.Get("Location"))
+	}
 }
 
 func TestOIDCIDTokenRequiredClaims(t *testing.T) {
@@ -315,6 +356,7 @@ func TestOIDCIDTokenRequiredClaims(t *testing.T) {
 			"iss":   "https://idp.example.com",
 			"aud":   "cid",
 			"exp":   time.Now().Add(5 * time.Minute).Unix(),
+			"iat":   time.Now().Unix(),
 			"nonce": "n-1",
 			"sub":   "user-123",
 		}
@@ -329,6 +371,17 @@ func TestOIDCIDTokenRequiredClaims(t *testing.T) {
 		"missing sub": func(c map[string]any) { delete(c, "sub") },
 		"wrong aud":   func(c map[string]any) { c["aud"] = "another-client" },
 		"wrong iss":   func(c map[string]any) { c["iss"] = "https://evil.example.com" },
+		"missing iat": func(c map[string]any) { delete(c, "iat") },
+		"future iat":  func(c map[string]any) { c["iat"] = time.Now().Add(time.Hour).Unix() },
+		"future nbf":  func(c map[string]any) { c["nbf"] = time.Now().Add(time.Hour).Unix() },
+		"wrong azp":   func(c map[string]any) { c["azp"] = "another-client" },
+		"multiple aud without azp": func(c map[string]any) {
+			c["aud"] = []string{"cid", "another-client"}
+		},
+		"multiple aud with another azp": func(c map[string]any) {
+			c["aud"] = []string{"cid", "another-client"}
+			c["azp"] = "another-client"
+		},
 	} {
 		claims := valid()
 		mutate(claims)
@@ -336,38 +389,73 @@ func TestOIDCIDTokenRequiredClaims(t *testing.T) {
 			t.Errorf("expected id_token with %s to be rejected", name)
 		}
 	}
+
+	// Time claims tolerate small clock drift and fractional values, and azp
+	// naming this client is fine with one audience or several.
+	for name, mutate := range map[string]func(map[string]any){
+		"iat slightly ahead": func(c map[string]any) { c["iat"] = time.Now().Add(30 * time.Second).Unix() },
+		"fractional iat":     func(c map[string]any) { c["iat"] = float64(time.Now().Unix()) + 0.5 },
+		"past nbf":           func(c map[string]any) { c["nbf"] = time.Now().Add(-time.Minute).Unix() },
+		"own azp":            func(c map[string]any) { c["azp"] = "cid" },
+		"multiple aud with own azp": func(c map[string]any) {
+			c["aud"] = []string{"cid", "another-client"}
+			c["azp"] = "cid"
+		},
+	} {
+		claims := valid()
+		mutate(claims)
+		if _, err := mgr.oidc.validateIDTokenClaims(makeTestJWT(t, claims), "n-1"); err != nil {
+			t.Errorf("expected id_token with %s to pass, got %v", name, err)
+		}
+	}
 }
 
 func TestOIDCDiscoveryRejectsInsecureEndpoints(t *testing.T) {
-	var srv *httptest.Server
-	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(oidcDiscovery{
-			Issuer:                srv.URL,
-			AuthorizationEndpoint: "http://idp.example.com/authorize",
-			TokenEndpoint:         srv.URL + "/token",
-			UserinfoEndpoint:      srv.URL + "/userinfo",
-		})
-	}))
-	defer srv.Close()
+	discover := func(mutate func(*oidcDiscovery)) error {
+		var srv *httptest.Server
+		srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			disc := oidcDiscovery{
+				Issuer:                srv.URL,
+				AuthorizationEndpoint: srv.URL + "/authorize",
+				TokenEndpoint:         srv.URL + "/token",
+				UserinfoEndpoint:      srv.URL + "/userinfo",
+				JWKSURI:               srv.URL + "/jwks",
+			}
+			mutate(&disc)
+			_ = json.NewEncoder(w).Encode(disc)
+		}))
+		defer srv.Close()
 
-	mgr, err := NewManager(Config{
-		Username:   "admin",
-		SessionTTL: "1h",
-		OIDC: OIDCConfig{
-			Enabled:       true,
-			IssuerURL:     srv.URL,
-			ClientID:      "cid",
-			ClientSecret:  "csec",
-			RedirectURL:   "https://router.example.com/auth/oidc/callback",
-			AllowedEmails: []string{"alice@example.com"},
-		},
-	}, true, []byte("login"))
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
+		mgr, err := NewManager(Config{
+			Username:   "admin",
+			SessionTTL: "1h",
+			OIDC: OIDCConfig{
+				Enabled:       true,
+				IssuerURL:     srv.URL,
+				ClientID:      "cid",
+				ClientSecret:  "csec",
+				RedirectURL:   "https://router.example.com/auth/oidc/callback",
+				AllowedEmails: []string{"alice@example.com"},
+			},
+		}, true, []byte("login"))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		mgr.oidc.httpClient = srv.Client()
+		_, err = mgr.oidc.getDiscovery(t.Context())
+		return err
 	}
-	mgr.oidc.httpClient = srv.Client()
 
-	if _, err := mgr.oidc.getDiscovery(t.Context()); err == nil {
-		t.Fatalf("expected discovery with non-localhost http:// endpoint to be rejected")
+	if err := discover(func(*oidcDiscovery) {}); err != nil {
+		t.Fatalf("expected a complete https discovery document to be accepted, got %v", err)
+	}
+	for name, mutate := range map[string]func(*oidcDiscovery){
+		"http authorization_endpoint": func(d *oidcDiscovery) { d.AuthorizationEndpoint = "http://idp.example.com/authorize" },
+		"http jwks_uri":               func(d *oidcDiscovery) { d.JWKSURI = "http://idp.example.com/jwks" },
+		"missing jwks_uri":            func(d *oidcDiscovery) { d.JWKSURI = "" },
+	} {
+		if err := discover(mutate); err == nil {
+			t.Errorf("expected discovery with %s to be rejected", name)
+		}
 	}
 }

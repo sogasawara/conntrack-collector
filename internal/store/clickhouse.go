@@ -477,10 +477,11 @@ var (
 	}
 )
 
-// statsSourceFor picks the rollup whenever it can answer the filter. IP and
-// port filters match post-NAT addresses and source ports, which only the raw
-// table holds. The rollup works in whole minutes, so its window starts at the
-// beginning of the minute containing From.
+// statsSourceFor reports whether the filter can be answered from the rollup.
+// IP and port filters match post-NAT addresses and source ports, which only the
+// raw table holds. When eligible, GetStats still combines the rollup's whole
+// minutes with the raw table's partial edge minutes (see buildRollupUnion), so
+// the answer covers exactly the requested window.
 func statsSourceFor(f QueryFilter) statsSource {
 	if strings.TrimSpace(f.IP) == "" && f.Port == 0 {
 		return rollupSource
@@ -494,9 +495,31 @@ func (s *Store) GetStats(ctx context.Context, f QueryFilter) (*StatsResponse, er
 	f.From, f.To = from, to
 
 	src := statsSourceFor(f)
-	whereSQL, args, err := buildFlowWhere(f, src)
-	if err != nil {
-		return nil, err
+	var (
+		whereSQL string
+		args     []any
+	)
+	if src.rollup {
+		// Answer the window exactly: whole minutes from flows_1m, partial
+		// edge minutes from the raw table.
+		unionExpr, unionArgs, err := buildRollupUnion(f, from, to)
+		if err != nil {
+			return nil, err
+		}
+		src = statsSource{
+			table:    unionExpr,
+			timeCol:  "t",
+			flows:    "sum(flow_count)",
+			natFlows: "sumIf(flow_count, has_nat = 1)",
+			rollup:   true,
+		}
+		whereSQL, args = "1", unionArgs
+	} else {
+		var err error
+		whereSQL, args, err = buildFlowWhere(f, src)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	resp := &StatsResponse{
@@ -610,12 +633,11 @@ func (s *Store) GetStats(ctx context.Context, f QueryFilter) (*StatsResponse, er
 		return nil
 	}
 
-	err = runLimited(ctx, statsConcurrency,
+	if err := runLimited(ctx, statsConcurrency,
 		totals, byVersion, byProto,
 		topIPs("src_ip", &resp.TopSrcIPs), topIPs("dst_ip", &resp.TopDstIPs),
 		topPorts, timeSeries,
-	)
-	if err != nil {
+	); err != nil {
 		return nil, err
 	}
 	return resp, nil
@@ -731,15 +753,26 @@ func chooseBucketSeconds(from, to time.Time) int {
 	}
 }
 
-// buildFlowWhere renders the filter as a WHERE clause for the given source.
-// Filter mistakes are reported as errors wrapping ErrInvalidFilter.
+// buildFlowWhere renders the time window plus filters as a WHERE clause for a
+// plain table source (the raw flows table). Rollup-backed statistics use
+// buildRollupUnion instead. Filter mistakes are reported as errors wrapping
+// ErrInvalidFilter.
 func buildFlowWhere(f QueryFilter, src statsSource) (string, []any, error) {
 	from, to := normalizeWindow(f.From, f.To)
-	if src.rollup {
-		from = from.Truncate(time.Minute)
+	filters, fargs, err := filterClauses(f, src)
+	if err != nil {
+		return "", nil, err
 	}
-	clauses := []string{src.timeCol + " >= ?", src.timeCol + " <= ?"}
-	args := []any{from, to}
+	clauses := append([]string{src.timeCol + " >= ?", src.timeCol + " <= ?"}, filters...)
+	args := append([]any{from, to}, fargs...)
+	return strings.Join(clauses, " AND "), args, nil
+}
+
+// filterClauses renders everything except the time window. src is consulted
+// only to reject filters a source cannot answer.
+func filterClauses(f QueryFilter, src statsSource) ([]string, []any, error) {
+	var clauses []string
+	var args []any
 
 	if host := strings.TrimSpace(f.Host); host != "" {
 		clauses = append(clauses, "host = ?")
@@ -754,7 +787,7 @@ func buildFlowWhere(f QueryFilter, src statsSource) (string, []any, error) {
 	}
 	if f.Port > 0 {
 		if src.rollup {
-			return "", nil, errors.New("port filter is not available on the rollup table")
+			return nil, nil, errors.New("port filter is not available on the rollup table")
 		}
 		clauses = append(clauses, "(src_port = ? OR dst_port = ? OR post_nat_src_port = ? OR post_nat_dst_port = ?)")
 		args = append(args, f.Port, f.Port, f.Port, f.Port)
@@ -762,18 +795,18 @@ func buildFlowWhere(f QueryFilter, src statsSource) (string, []any, error) {
 	if pStr := strings.TrimSpace(f.Proto); pStr != "" {
 		pNum, err := parseProtoFilter(pStr)
 		if err != nil {
-			return "", nil, fmt.Errorf("%w: %v", ErrInvalidFilter, err)
+			return nil, nil, fmt.Errorf("%w: %v", ErrInvalidFilter, err)
 		}
 		clauses = append(clauses, "proto = ?")
 		args = append(args, pNum)
 	}
 	if ipFilter := strings.TrimSpace(f.IP); ipFilter != "" {
 		if src.rollup {
-			return "", nil, errors.New("IP filter is not available on the rollup table")
+			return nil, nil, errors.New("IP filter is not available on the rollup table")
 		}
 		startIP, endIP, isRange, err := parseIPOrCIDRRange(ipFilter)
 		if err != nil {
-			return "", nil, fmt.Errorf("%w: %v", ErrInvalidFilter, err)
+			return nil, nil, fmt.Errorf("%w: %v", ErrInvalidFilter, err)
 		}
 		if isRange {
 			clauses = append(clauses, "((src_ip >= ? AND src_ip <= ?) OR (dst_ip >= ? AND dst_ip <= ?) OR (post_nat_src_ip >= ? AND post_nat_src_ip <= ?) OR (post_nat_dst_ip >= ? AND post_nat_dst_ip <= ?))")
@@ -784,7 +817,71 @@ func buildFlowWhere(f QueryFilter, src statsSource) (string, []any, error) {
 		}
 	}
 
-	return strings.Join(clauses, " AND "), args, nil
+	return clauses, args, nil
+}
+
+// Columns exposed by each branch of the rollup union. Both branches present the
+// same names and types so the rollup aggregate expressions (sum(flow_count),
+// sum(packets), ...) run unchanged over the combined source.
+const (
+	rollupBranchCols = "minute AS t, protocol_version, proto, src_ip, dst_ip, dst_port, has_nat, packets, bytes, flow_count"
+	rawBranchCols    = "toDateTime(toStartOfMinute(flow_end)) AS t, protocol_version, proto, src_ip, dst_ip, dst_port, has_nat, packets, bytes, toUInt64(1) AS flow_count"
+)
+
+// ceilMinute rounds t up to the next whole minute (a no-op when already aligned).
+func ceilMinute(t time.Time) time.Time {
+	trunc := t.Truncate(time.Minute)
+	if trunc.Before(t) {
+		return trunc.Add(time.Minute)
+	}
+	return trunc
+}
+
+// buildRollupUnion builds a FROM expression that answers a time window exactly
+// while still using the rollup: whole minutes inside the window are read from
+// flows_1m, and the partial first minute and everything from the last whole
+// minute up to and including to are read from the raw flows table. Without this, the rollup could include flows up to a minute outside
+// [from, to] and disagree with the raw table over the same window.
+//
+// The returned args are positional and must be passed in the order the
+// placeholders appear in the expression (the branches are joined in order).
+func buildRollupUnion(f QueryFilter, from, to time.Time) (string, []any, error) {
+	filters, fargs, err := filterClauses(f, rollupSource)
+	if err != nil {
+		return "", nil, err
+	}
+	filterSQL := ""
+	if len(filters) > 0 {
+		filterSQL = " AND " + strings.Join(filters, " AND ")
+	}
+
+	fromS := ceilMinute(from)
+	toS := to.Truncate(time.Minute)
+
+	var branches []string
+	var args []any
+	if fromS.Before(toS) {
+		branches = append(branches, "SELECT "+rollupBranchCols+" FROM flows_1m WHERE minute >= ? AND minute < ?"+filterSQL)
+		args = append(args, fromS, toS)
+		args = append(args, fargs...)
+		if from.Before(fromS) {
+			branches = append(branches, "SELECT "+rawBranchCols+" FROM flows WHERE flow_end >= ? AND flow_end < ?"+filterSQL)
+			args = append(args, from, fromS)
+			args = append(args, fargs...)
+		}
+		// Always present, even when to is minute-aligned: the window is
+		// closed at to, so flows ending exactly then still belong to it.
+		branches = append(branches, "SELECT "+rawBranchCols+" FROM flows WHERE flow_end >= ? AND flow_end <= ?"+filterSQL)
+		args = append(args, toS, to)
+		args = append(args, fargs...)
+	} else {
+		// The window contains no whole minute (it spans at most one), so the
+		// raw table answers all of it.
+		branches = append(branches, "SELECT "+rawBranchCols+" FROM flows WHERE flow_end >= ? AND flow_end <= ?"+filterSQL)
+		args = append(args, from, to)
+		args = append(args, fargs...)
+	}
+	return "(" + strings.Join(branches, " UNION ALL ") + ") AS src", args, nil
 }
 
 func parseProtoFilter(s string) (uint8, error) {

@@ -29,7 +29,12 @@ type oidcDiscovery struct {
 	AuthorizationEndpoint string `json:"authorization_endpoint"`
 	TokenEndpoint         string `json:"token_endpoint"`
 	UserinfoEndpoint      string `json:"userinfo_endpoint"`
+	JWKSURI               string `json:"jwks_uri"`
 }
+
+// idTokenClockSkew is the tolerance, in seconds, applied to the id_token's
+// time claims to absorb clock drift between this host and the provider.
+const idTokenClockSkew = 60
 
 type oidcTxState struct {
 	State        string `json:"s"`
@@ -45,14 +50,17 @@ type oidcTokenResponse struct {
 }
 
 type oidcIDTokenClaims struct {
-	Issuer        string   `json:"iss"`
-	Audience      any      `json:"aud"`
-	ExpiresUnix   int64    `json:"exp"`
-	Nonce         string   `json:"nonce"`
-	Subject       string   `json:"sub"`
-	Email         string   `json:"email"`
-	EmailVerified any      `json:"email_verified"`
-	Groups        []string `json:"groups"`
+	Issuer          string   `json:"iss"`
+	Audience        any      `json:"aud"`
+	ExpiresUnix     int64    `json:"exp"`
+	IssuedAt        *float64 `json:"iat"`
+	NotBefore       *float64 `json:"nbf"`
+	AuthorizedParty string   `json:"azp"`
+	Nonce           string   `json:"nonce"`
+	Subject         string   `json:"sub"`
+	Email           string   `json:"email"`
+	EmailVerified   any      `json:"email_verified"`
+	Groups          []string `json:"groups"`
 }
 
 type oidcUserInfo struct {
@@ -75,6 +83,10 @@ type OIDCProvider struct {
 	discMu      sync.Mutex
 	disc        *oidcDiscovery
 	discFetched time.Time
+
+	jwkMu      sync.Mutex
+	jwkKeys    []verifyKey
+	jwkFetched time.Time
 }
 
 // NewOIDCProvider validates OIDC configuration and creates an OIDCProvider.
@@ -184,6 +196,9 @@ func (o *OIDCProvider) getDiscovery(ctx context.Context) (*oidcDiscovery, error)
 	if disc.AuthorizationEndpoint == "" || disc.TokenEndpoint == "" || disc.UserinfoEndpoint == "" {
 		return nil, errors.New("oidc discovery missing required endpoints")
 	}
+	if disc.JWKSURI == "" {
+		return nil, errors.New("oidc discovery missing jwks_uri")
+	}
 	if err := validateHTTPSOrLocalURL("oidc.authorization_endpoint", disc.AuthorizationEndpoint); err != nil {
 		return nil, err
 	}
@@ -191,6 +206,9 @@ func (o *OIDCProvider) getDiscovery(ctx context.Context) (*oidcDiscovery, error)
 		return nil, err
 	}
 	if err := validateHTTPSOrLocalURL("oidc.userinfo_endpoint", disc.UserinfoEndpoint); err != nil {
+		return nil, err
+	}
+	if err := validateHTTPSOrLocalURL("oidc.jwks_uri", disc.JWKSURI); err != nil {
 		return nil, err
 	}
 
@@ -353,6 +371,12 @@ func (o *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := o.verifyIDTokenSignature(r.Context(), tok.IDToken, disc); err != nil {
+		log.Printf("[WARN] OIDC id_token signature verification failed: %v", err)
+		redirectLoginError(w, r, "sso_error")
+		return
+	}
+
 	claims, err := o.validateIDTokenClaims(tok.IDToken, tx.Nonce)
 	if err != nil {
 		log.Printf("[WARN] OIDC id_token validation failed: %v", err)
@@ -464,14 +488,32 @@ func (o *OIDCProvider) validateIDTokenClaims(idToken, expectedNonce string) (*oi
 	if !audienceContains(claims.Audience, o.cfg.ClientID) {
 		return nil, errors.New("id_token audience mismatch")
 	}
+	// OIDC Core 3.1.3.7: a token issued for several audiences must name the
+	// party it was issued to, and that party must be this client.
+	if claims.AuthorizedParty != "" && claims.AuthorizedParty != o.cfg.ClientID {
+		return nil, fmt.Errorf("id_token azp mismatch: %q", claims.AuthorizedParty)
+	}
+	if claims.AuthorizedParty == "" && audienceCount(claims.Audience) > 1 {
+		return nil, errors.New("id_token has multiple audiences but no azp")
+	}
 	if subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
 		return nil, errors.New("id_token nonce mismatch")
 	}
 	if claims.ExpiresUnix <= 0 {
 		return nil, errors.New("id_token missing exp")
 	}
-	if o.auth.now().Unix() > claims.ExpiresUnix+60 {
+	now := o.auth.now().Unix()
+	if now > claims.ExpiresUnix+idTokenClockSkew {
 		return nil, errors.New("id_token expired")
+	}
+	if claims.IssuedAt == nil {
+		return nil, errors.New("id_token missing iat")
+	}
+	if int64(*claims.IssuedAt) > now+idTokenClockSkew {
+		return nil, errors.New("id_token issued in the future")
+	}
+	if claims.NotBefore != nil && int64(*claims.NotBefore) > now+idTokenClockSkew {
+		return nil, errors.New("id_token not yet valid")
 	}
 	if claims.Subject == "" {
 		return nil, errors.New("id_token missing sub")
@@ -545,6 +587,17 @@ func audienceContains(aud any, clientID string) bool {
 		}
 	}
 	return false
+}
+
+// audienceCount returns how many audiences the aud claim names.
+func audienceCount(aud any) int {
+	switch v := aud.(type) {
+	case string:
+		return 1
+	case []any:
+		return len(v)
+	}
+	return 0
 }
 
 func parseBoolClaim(v any) bool {

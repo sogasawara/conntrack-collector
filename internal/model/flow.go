@@ -112,20 +112,20 @@ func FormatTCPFlags(flags uint8) string {
 		return ""
 	}
 	var parts []string
+	if flags&0x01 != 0 {
+		parts = append(parts, "FIN")
+	}
 	if flags&0x02 != 0 {
 		parts = append(parts, "SYN")
 	}
-	if flags&0x10 != 0 {
-		parts = append(parts, "ACK")
+	if flags&0x04 != 0 {
+		parts = append(parts, "RST")
 	}
 	if flags&0x08 != 0 {
 		parts = append(parts, "PSH")
 	}
-	if flags&0x01 != 0 {
-		parts = append(parts, "FIN")
-	}
-	if flags&0x04 != 0 {
-		parts = append(parts, "RST")
+	if flags&0x10 != 0 {
+		parts = append(parts, "ACK")
 	}
 	if flags&0x20 != 0 {
 		parts = append(parts, "URG")
@@ -188,11 +188,15 @@ func NewHostResolver(inlineMap string, hostsFile string, enableRDNS bool) (*Host
 			if len(kv) != 2 {
 				return nil, fmt.Errorf("invalid host mapping %q (expected ip=name)", pair)
 			}
-			ipKey := DisplayIP(net.ParseIP(strings.TrimSpace(kv[0])))
-			if ipKey == "" {
-				ipKey = strings.TrimSpace(kv[0])
+			ipKey, err := hostMapKey(kv[0])
+			if err != nil {
+				return nil, fmt.Errorf("invalid host mapping %q: %w", pair, err)
 			}
-			hr.overrides[ipKey] = strings.TrimSpace(kv[1])
+			name := strings.TrimSpace(kv[1])
+			if name == "" {
+				return nil, fmt.Errorf("invalid host mapping %q: empty hostname", pair)
+			}
+			hr.overrides[ipKey] = name
 		}
 	}
 
@@ -213,9 +217,9 @@ func NewHostResolver(inlineMap string, hostsFile string, enableRDNS bool) (*Host
 			if len(fields) < 2 {
 				continue
 			}
-			ipKey := DisplayIP(net.ParseIP(fields[0]))
-			if ipKey == "" {
-				ipKey = fields[0]
+			ipKey, err := hostMapKey(fields[0])
+			if err != nil {
+				return nil, fmt.Errorf("hosts file %s: line %q: %w", hostsFile, line, err)
 			}
 			hr.overrides[ipKey] = fields[1]
 		}
@@ -225,6 +229,20 @@ func NewHostResolver(inlineMap string, hostsFile string, enableRDNS bool) (*Host
 	}
 
 	return hr, nil
+}
+
+// hostMapKey validates an exporter address used as a hosts-file key and
+// returns the canonical form the resolver looks up by.
+func hostMapKey(raw string) (string, error) {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return "", fmt.Errorf("invalid IP address %q", raw)
+	}
+	key := DisplayIP(ip)
+	if key == "" {
+		return "", fmt.Errorf("IP address %q cannot be used as an exporter key", raw)
+	}
+	return key, nil
 }
 
 // Resolve returns the mapped hostname for an exporter IP, falling back to a

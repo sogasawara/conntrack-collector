@@ -2,6 +2,11 @@
 Description=Conntrack Collector Web UI (Decoupled ClickHouse Flow Explorer)
 After=network-online.target
 Wants=network-online.target
+# Both files must be created by an admin before the first start (see the
+# comments below). Without them the start fails once with a clear "assertion
+# failed" message instead of restarting every few seconds.
+AssertPathExists=/etc/conntrack-collector/clickhouse.env
+AssertPathExists=/etc/conntrack-collector/web.json
 
 [Service]
 Type=simple
@@ -26,6 +31,10 @@ ExecStart=/usr/local/bin/conntrack-collector-web -config %d/web.json
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3s
+# Exit status 78 means the server rejected its configuration (unreadable
+# web.json, no sign-in method, a placeholder password hash). Restarting cannot
+# fix that, so stay failed until the config is edited.
+RestartPreventExitStatus=78
 LimitNOFILE=65536
 
 # Network-facing service: run it unprivileged and sandboxed.
