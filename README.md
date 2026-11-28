@@ -173,6 +173,23 @@ CLICKHOUSE_TEST_ADDR=127.0.0.1:9000 CLICKHOUSE_TEST_USER=netflow CLICKHOUSE_TEST
   go test ./internal/store -run Integration
 ```
 
+## Packages (`.deb` / `.rpm`)
+
+Split `.deb` and `.rpm` packages (`conntrack-collector`, `conntrack-collector-web`, and `flowctl` for `amd64`/`x86_64` and `arm64`/`aarch64`) are published on tagged GitHub releases so the collector, web explorer, and CLI can be installed and upgraded independently:
+
+```bash
+make package VERSION=0.1.0
+# Outputs dist/*.deb and dist/*.rpm
+```
+
+Example EL/RHEL or Debian/Ubuntu install:
+
+```bash
+sudo dnf install ./dist/conntrack-collector-0.1.0-1.x86_64.rpm ./dist/flowctl-0.1.0-1.x86_64.rpm
+# or on Debian/Ubuntu:
+sudo apt install ./dist/conntrack-collector_0.1.0_amd64.deb ./dist/flowctl_0.1.0_amd64.deb
+```
+
 ## License
 
 Licensed under the [MIT License](LICENSE). Provided as-is without warranty.
