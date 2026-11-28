@@ -1,8 +1,8 @@
 # Binaries
 bin/
-conntrack-collector
-conntrack-collector-web
-flowctl
+/conntrack-collector
+/conntrack-collector-web
+/flowctl
 *.exe
 *.test
 
