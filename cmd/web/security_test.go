@@ -177,7 +177,10 @@ func TestAPIAndUIRequireLogin(t *testing.T) {
 			t.Errorf("GET %s without a session: %d -> %q, want 302 -> /login", path, resp.StatusCode, resp.Header.Get("Location"))
 		}
 	}
-	// The login page and its config are public.
+	// The login page, its config, and minimal /healthz probe are public.
+	if resp := get("/healthz"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz: %d", resp.StatusCode)
+	}
 	if resp := get("/login"); resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /login: %d", resp.StatusCode)
 	}

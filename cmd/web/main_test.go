@@ -21,6 +21,10 @@ type fakeStore struct {
 	filter store.QueryFilter
 }
 
+func (f *fakeStore) Ping(ctx context.Context) error {
+	return f.err
+}
+
 func (f *fakeStore) ListHosts(ctx context.Context, from, to time.Time) ([]store.HostSummary, error) {
 	return []store.HostSummary{{Host: "router"}}, f.err
 }
@@ -154,5 +158,19 @@ func TestParseLast(t *testing.T) {
 		if got, err := parseLast(in); err != nil || got != want {
 			t.Errorf("parseLast(%q) = %v, %v", in, got, err)
 		}
+	}
+}
+
+func TestHealthz(t *testing.T) {
+	rec := httptest.NewRecorder()
+	(&webServer{db: &fakeStore{}}).routes(openAuth(t)).ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok\n" {
+		t.Fatalf("healthy /healthz: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	recErr := httptest.NewRecorder()
+	(&webServer{db: &fakeStore{err: errors.New("secret-db-host:9000 down")}}).routes(openAuth(t)).ServeHTTP(recErr, httptest.NewRequest("GET", "/healthz", nil))
+	if recErr.Code != http.StatusServiceUnavailable || recErr.Body.String() != "unavailable\n" {
+		t.Fatalf("unhealthy /healthz: code=%d body=%q", recErr.Code, recErr.Body.String())
 	}
 }

@@ -237,6 +237,11 @@ func IsServerRejection(err error) bool {
 	return errors.As(err, &ex)
 }
 
+// Ping checks whether ClickHouse is reachable.
+func (s *Store) Ping(ctx context.Context) error {
+	return s.conn.Ping(ctx)
+}
+
 // Close closes the underlying ClickHouse connection pool.
 func (s *Store) Close() error {
 	return s.conn.Close()

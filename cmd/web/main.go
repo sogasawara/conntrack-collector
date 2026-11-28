@@ -32,6 +32,7 @@ const maxQueryWindow = 366 * 24 * time.Hour
 
 // flowStore is the part of the store the HTTP handlers need.
 type flowStore interface {
+	Ping(ctx context.Context) error
 	ListHosts(ctx context.Context, from, to time.Time) ([]store.HostSummary, error)
 	GetStats(ctx context.Context, f store.QueryFilter) (*store.StatsResponse, error)
 	QueryFlows(ctx context.Context, f store.QueryFilter) ([]model.Flow, error)
@@ -196,7 +197,29 @@ func (s *webServer) routes(authMgr *auth.Manager) http.Handler {
 		log.Fatalf("Failed to mount embedded static FS: %v", err)
 	}
 	mux.Handle("/", http.FileServer(http.FS(sub)))
-	return authMgr.Handler(mux)
+
+	root := http.NewServeMux()
+	root.HandleFunc("GET /healthz", s.handleHealthz)
+	root.Handle("/", authMgr.Handler(mux))
+	return root
+}
+
+func (s *webServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	if err := s.db.Ping(ctx); err != nil {
+		log.Printf("[WARN] healthz check failed: %v", err)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("unavailable\n"))
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ok\n"))
 }
 
 // writeQueryError answers a failed store call. Filter mistakes are the

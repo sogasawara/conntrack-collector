@@ -102,7 +102,7 @@ A minimal file:
 
 Unknown keys are rejected at startup, so a misspelled setting fails loudly instead of being silently ignored. `auth.session_ttl` defaults to `24h`. `auth.session_secret` is optional: when omitted, a random secret is generated at each start (so everyone is signed out on restart); if you set one, it must be at least 32 characters. Sign-in attempts are limited to 10 per minute per client address (per /64 for IPv6).
 
-`/api/health` is behind sign-in like every other route.
+`/api/health` is behind sign-in like every other `/api/*` route. For unauthenticated uptime probes, `GET /healthz` returns plain text `ok` (`200`) when ClickHouse responds to ping or `unavailable` (`503`) otherwise, with no counts or error details.
 
 ### 3. HTTPS (recommended)
 
