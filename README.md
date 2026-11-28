@@ -1,6 +1,6 @@
 # Conntrack Collector (`conntrack-collector`)
 
-Decoupled NetFlow v5 / NetFlow v9 / IPFIX (v10) collector, ClickHouse storage backend, CLI query tool (`flowctl`), and web explorer (`conntrack-collector-web`). Designed as the companion collector to [`conntrack-netflow`](https://github.com/sogasawara/conntrack-netflow) while also ingesting NetFlow v5 and v9 from routers and switches.
+Decoupled NetFlow v5 / NetFlow v9 / IPFIX (v10) collector, ClickHouse storage backend, CLI query tool (`flowctl`), and web explorer (`conntrack-collector-web`). Designed as the companion collector to [`conntrack-netflow`](https://github.com/sogasawara/conntrack-netflow) and [`conntrack-probe`](https://github.com/sogasawara/conntrack-probe) while also ingesting NetFlow v5 and v9 from routers and switches.
 
 ## Architecture
 
