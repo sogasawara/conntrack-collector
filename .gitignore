@@ -1,0 +1,17 @@
+# Binaries
+bin/
+conntrack-collector
+conntrack-collector-web
+flowctl
+*.exe
+*.test
+
+# Local env / secrets
+*.env
+hosts.conf
+
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

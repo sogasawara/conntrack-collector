@@ -1,0 +1,1043 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>NetFlow &amp; IPFIX Flow Explorer</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      --bg-light: #f4f6fb;
+      --bg-dark: #090d16;
+      --card-light: #ffffff;
+      --card-dark: #111827;
+      --surface-light: #eef2f8;
+      --surface-dark: #0b1220;
+      --border-light: #d8e0ec;
+      --border-dark: #1f293d;
+      --text-light: #111827;
+      --text-dark: #f3f4f6;
+      --muted-light: #4b5563;
+      --muted-dark: #9ca3af;
+      --brand-light: #1d4ed8;
+      --brand-dark: #38bdf8;
+      --green-light: #047857;
+      --green-dark: #34d399;
+      --amber-light: #b45309;
+      --amber-dark: #fbbf24;
+      --purple-light: #6d28d9;
+      --purple-dark: #c084fc;
+      --hover-light: #e7edf7;
+      --hover-dark: #1a2438;
+
+      --bg: var(--bg-light);
+      --card-bg: var(--card-light);
+      --surface-bg: var(--surface-light);
+      --border: var(--border-light);
+      --text-main: var(--text-light);
+      --text-muted: var(--muted-light);
+      --brand: var(--brand-light);
+      --green: var(--green-light);
+      --amber: var(--amber-light);
+      --purple: var(--purple-light);
+      --row-hover: var(--hover-light);
+      --scrollbar-thumb: #94a3b8;
+      --scrollbar-track: #e2e8f0;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --card-bg: var(--card-dark);
+        --surface-bg: var(--surface-dark);
+        --border: var(--border-dark);
+        --text-main: var(--text-dark);
+        --text-muted: var(--muted-dark);
+        --brand: var(--brand-dark);
+        --green: var(--green-dark);
+        --amber: var(--amber-dark);
+        --purple: var(--purple-dark);
+        --row-hover: var(--hover-dark);
+        --scrollbar-thumb: #475569;
+        --scrollbar-track: #0f172a;
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --card-bg: light-dark(var(--card-light), var(--card-dark));
+        --surface-bg: light-dark(var(--surface-light), var(--surface-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text-main: light-dark(var(--text-light), var(--text-dark));
+        --text-muted: light-dark(var(--muted-light), var(--muted-dark));
+        --brand: light-dark(var(--brand-light), var(--brand-dark));
+        --green: light-dark(var(--green-light), var(--green-dark));
+        --amber: light-dark(var(--amber-light), var(--amber-dark));
+        --purple: light-dark(var(--purple-light), var(--purple-dark));
+        --row-hover: light-dark(var(--hover-light), var(--hover-dark));
+        --scrollbar-thumb: light-dark(#94a3b8, #475569);
+        --scrollbar-track: light-dark(#e2e8f0, #0f172a);
+      }
+    }
+
+    html {
+      accent-color: var(--brand);
+      scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text-main);
+      line-height: 1.45;
+      padding: 20px;
+      min-height: 100vh;
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 16px;
+      padding-bottom: 16px;
+      margin-bottom: 20px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #2563eb, #06b6d4);
+      color: #fff;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+      font-size: 1rem;
+    }
+
+    .brand h1 {
+      font-size: 1.2rem;
+      font-weight: 700;
+    }
+
+    .brand p {
+      font-size: 0.82rem;
+      color: var(--text-muted);
+    }
+
+    .controls-bar {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin-bottom: 20px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .control-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .control-label {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    input, select, button {
+      font: inherit;
+      font-size: 0.85rem;
+    }
+
+    .field {
+      background: var(--surface-bg);
+      color: var(--text-main);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 10px;
+      outline: none;
+    }
+
+    .field:focus {
+      border-color: var(--brand);
+    }
+
+    .btn {
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      border-radius: 7px;
+      padding: 7px 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .btn:hover {
+      background: #1d4ed8;
+    }
+
+    .btn-ghost {
+      background: var(--surface-bg);
+      color: var(--text-main);
+      border: 1px solid var(--border);
+    }
+
+    .btn-ghost:hover {
+      background: var(--row-hover);
+    }
+
+    .time-pills {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .pill-btn {
+      background: var(--surface-bg);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .pill-btn.active {
+      background: #2563eb;
+      color: #fff;
+      border-color: #2563eb;
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+
+    .card-title {
+      font-size: 0.75rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+
+    .card-value {
+      font-size: 1.65rem;
+      font-weight: 700;
+    }
+
+    .card-sub {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      margin-top: 4px;
+    }
+
+    .chart-card {
+      margin-bottom: 20px;
+    }
+
+    .chart-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .chart-wrap {
+      width: 100%;
+      height: 180px;
+      position: relative;
+    }
+
+    .chart-wrap svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .three-col {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+
+    .list-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.84rem;
+      gap: 10px;
+    }
+
+    .list-row:last-child {
+      border-bottom: none;
+    }
+
+    .clickable {
+      color: var(--brand);
+      cursor: pointer;
+      background: none;
+      border: none;
+      padding: 0;
+      font: inherit;
+      text-align: left;
+      word-break: break-all;
+    }
+
+    .clickable:hover {
+      text-decoration: underline;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+
+    .badge-ipfix { background: rgba(6, 182, 212, 0.18); color: var(--brand); }
+    .badge-nfv9 { background: rgba(168, 85, 247, 0.18); color: var(--purple); }
+    .badge-nfv5 { background: rgba(245, 158, 11, 0.18); color: var(--amber); }
+    .badge-nat { background: rgba(16, 185, 129, 0.18); color: var(--green); }
+    .badge-proto { background: var(--surface-bg); border: 1px solid var(--border); color: var(--text-main); }
+
+    .table-card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+
+    .table-head-bar {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(640px, 75vh);
+      container-type: inline-size;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 0.83rem;
+      text-align: left;
+    }
+
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 2;
+    }
+
+    th {
+      background: var(--surface-bg);
+      color: var(--text-muted);
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    td {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    tbody tr:hover td {
+      background: var(--row-hover);
+    }
+
+    .flow-path {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      background: var(--surface-bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 9px;
+      font-size: 0.78rem;
+    }
+
+    @container (width < 600px) {
+      table, thead, tbody, tr, th, td {
+        display: block;
+      }
+      thead {
+        display: none;
+      }
+      tr {
+        margin-block-end: 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 6px;
+      }
+      td {
+        border-bottom: none;
+        padding: 4px 8px;
+      }
+      td::before {
+        content: attr(data-label) ": ";
+        font-weight: 700;
+        color: var(--text-muted);
+      }
+    }
+
+    dialog {
+      margin: auto;
+      background: var(--card-bg);
+      color: var(--text-main);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      inline-size: min(1280px, 94vw);
+      max-block-size: 88vh;
+      padding: 0;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+
+    dialog[open] {
+      display: flex;
+      flex-direction: column;
+    }
+
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+
+    dialog::backdrop {
+      background: rgba(0, 0, 0, 0.62);
+      backdrop-filter: blur(3px);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+
+    .dialog-header {
+      padding: 16px 20px;
+      background: var(--surface-bg);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .dialog-header h1 {
+      font-size: 1.05rem;
+      font-weight: 700;
+      word-break: break-all;
+    }
+
+    .dialog-body {
+      padding: 18px 20px;
+      overflow: auto;
+      flex: 1;
+    }
+
+    .status-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      margin-right: 6px;
+    }
+
+    .host-chips {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+    }
+
+    .host-chip {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 0.8rem;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--text-main);
+    }
+
+    .host-chip.active {
+      border-color: var(--brand);
+      box-shadow: 0 0 0 1px var(--brand);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-icon">NF</div>
+      <div>
+        <h1>NetFlow &amp; IPFIX Collector Explorer</h1>
+        <p>ClickHouse Historical Flow Store • <span id="status-text"><span class="status-dot"></span>Connected</span></p>
+      </div>
+    </div>
+    <div class="control-group">
+      <label class="control-label">
+        <input type="checkbox" id="auto-refresh" checked> Auto-refresh (30s)
+      </label>
+      <button type="button" class="btn" id="refresh-btn">Refresh</button>
+    </div>
+  </header>
+
+  <section class="host-chips" id="host-chips" aria-label="Exporter hosts"></section>
+
+  <form class="controls-bar" id="filter-form">
+    <div class="time-pills" id="time-pills">
+      <button type="button" class="pill-btn" data-last="15m">15m</button>
+      <button type="button" class="pill-btn active" data-last="1h">1h</button>
+      <button type="button" class="pill-btn" data-last="6h">6h</button>
+      <button type="button" class="pill-btn" data-last="24h">24h</button>
+      <button type="button" class="pill-btn" data-last="7d">7d</button>
+      <button type="button" class="pill-btn" data-last="30d">30d</button>
+    </div>
+
+    <div class="control-group">
+      <label class="control-label" for="host-select">Host</label>
+      <select id="host-select" class="field">
+        <option value="">All Hosts</option>
+      </select>
+    </div>
+
+    <div class="control-group">
+      <label class="control-label" for="ver-select">Format</label>
+      <select id="ver-select" class="field">
+        <option value="">All (IPFIX/v9/v5)</option>
+        <option value="ipfix">IPFIX (v10)</option>
+        <option value="nfv9">NetFlow v9</option>
+        <option value="nfv5">NetFlow v5</option>
+      </select>
+    </div>
+
+    <input id="ip-input" class="field mono" type="text" placeholder="IP or CIDR (e.g. 192.168.1.0/24)">
+    <input id="port-input" class="field mono" type="number" min="1" max="65535" placeholder="Port" style="width: 96px;">
+    <select id="proto-select" class="field">
+      <option value="">All L4</option>
+      <option value="tcp">TCP</option>
+      <option value="udp">UDP</option>
+      <option value="icmp">ICMP</option>
+      <option value="icmpv6">ICMPv6</option>
+    </select>
+
+    <label class="control-label">
+      <input type="checkbox" id="nat-only"> NAT Only
+    </label>
+
+    <button type="submit" class="btn">Search</button>
+    <button type="button" class="btn btn-ghost" id="clear-btn">Reset</button>
+  </form>
+
+  <section class="stats-grid">
+    <div class="card">
+      <div class="card-title">Matched Flows</div>
+      <div class="card-value mono" id="kpi-flows">--</div>
+      <div class="card-sub" id="kpi-versions">--</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Total Volume</div>
+      <div class="card-value mono" style="color: var(--green);" id="kpi-bytes">--</div>
+      <div class="card-sub" id="kpi-packets">-- packets</div>
+    </div>
+    <div class="card">
+      <div class="card-title">NAT Translated</div>
+      <div class="card-value mono" style="color: var(--amber);" id="kpi-nat">--</div>
+      <div class="card-sub">Pre/Post-NAT Tuples</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Top L4 Protocols</div>
+      <div class="card-value mono" id="kpi-top-proto">--</div>
+      <div class="card-sub" id="kpi-proto-list">--</div>
+    </div>
+  </section>
+
+  <section class="card chart-card">
+    <div class="chart-header">
+      <span class="card-title" style="margin: 0;">Traffic Timeline (Bytes per Bucket)</span>
+      <span class="card-sub mono" id="chart-meta">--</span>
+    </div>
+    <div class="chart-wrap" id="chart-wrap"></div>
+  </section>
+
+  <section class="three-col">
+    <div class="card">
+      <div class="card-title">Top Source IPs</div>
+      <div id="top-src-list"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">Top Destination IPs</div>
+      <div id="top-dst-list"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">Top Destination Ports</div>
+      <div id="top-port-list"></div>
+    </div>
+  </section>
+
+  <section class="table-card">
+    <div class="table-head-bar">
+      <strong id="flows-caption">Recent Flows</strong>
+      <span class="card-sub mono" id="flows-meta">--</span>
+    </div>
+    <div tabindex="0" role="region" aria-labelledby="flows-caption" class="table-wrapper">
+      <table>
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Host</th>
+            <th>Format</th>
+            <th>Proto</th>
+            <th>Flow &amp; NAT Translation Path</th>
+            <th>IfIndex</th>
+            <th>Packets</th>
+            <th>Bytes</th>
+          </tr>
+        </thead>
+        <tbody id="flows-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <dialog id="inspect-dialog" closedby="any" aria-labelledby="modal-title">
+    <div class="dialog-header">
+      <h1 id="modal-title" class="mono">Inspect Target</h1>
+      <form method="dialog">
+        <button type="submit" class="btn btn-ghost">Close</button>
+      </form>
+    </div>
+    <div class="dialog-body">
+      <div class="stats-grid" style="margin-bottom: 14px;">
+        <div class="card">
+          <div class="card-title">Flows</div>
+          <div class="card-value mono" id="dlg-flows">--</div>
+        </div>
+        <div class="card">
+          <div class="card-title">Volume</div>
+          <div class="card-value mono" style="color: var(--green);" id="dlg-bytes">--</div>
+        </div>
+        <div class="card">
+          <div class="card-title">NAT Flows</div>
+          <div class="card-value mono" style="color: var(--amber);" id="dlg-nat">--</div>
+        </div>
+      </div>
+      <div tabindex="0" role="region" aria-labelledby="modal-title" class="table-wrapper">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Host</th>
+              <th>Proto</th>
+              <th>Path</th>
+              <th>Packets</th>
+              <th>Bytes</th>
+            </tr>
+          </thead>
+          <tbody id="dlg-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </dialog>
+
+  <script>
+    const state = {
+      last: '1h',
+      host: '',
+      version: '',
+      ip: '',
+      port: '',
+      proto: '',
+      nat: false
+    };
+
+    const dialogEl = document.getElementById('inspect-dialog');
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      const outside = (e, d) => {
+        const r = d.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      dialogEl.addEventListener('pointerdown', (e) => { pressedOutside = outside(e, dialogEl); });
+      dialogEl.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e, dialogEl)) dialogEl.close(); });
+    }
+
+    function el(tag, attrs = {}, ...children) {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === 'className') node.className = v;
+        else if (k === 'onclick') node.addEventListener('click', v);
+        else if (v !== undefined && v !== null) node.setAttribute(k, v);
+      }
+      for (const child of children) {
+        if (child === null || child === undefined) continue;
+        node.append(typeof child === 'string' ? document.createTextNode(child) : child);
+      }
+      return node;
+    }
+
+    function fmtBytes(b) {
+      if (!b) return '0 B';
+      const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+      const i = Math.min(Math.floor(Math.log(b) / Math.log(1024)), units.length - 1);
+      return `${(b / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+    }
+
+    function fmtTime(iso) {
+      const d = new Date(iso);
+      return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+    }
+
+    function buildQueryParams(overrides = {}) {
+      const merged = { ...state, ...overrides };
+      const params = new URLSearchParams();
+      params.set('last', merged.last);
+      if (merged.host) params.set('host', merged.host);
+      if (merged.version) params.set('version', merged.version);
+      if (merged.ip) params.set('ip', merged.ip);
+      if (merged.port) params.set('port', merged.port);
+      if (merged.proto) params.set('proto', merged.proto);
+      if (merged.nat) params.set('nat', 'true');
+      return params;
+    }
+
+    async function refreshAll() {
+      const params = buildQueryParams();
+      try {
+        const [hostsRes, statsRes, flowsRes] = await Promise.all([
+          fetch(`/api/hosts?last=${encodeURIComponent(state.last === '15m' || state.last === '1h' ? '24h' : state.last)}`),
+          fetch(`/api/stats?${params.toString()}`),
+          fetch(`/api/flows?${params.toString()}&limit=150`)
+        ]);
+
+        if (hostsRes.ok) renderHosts(await hostsRes.json() || []);
+        if (statsRes.ok) renderStats(await statsRes.json());
+        if (flowsRes.ok) renderFlows(await flowsRes.json() || [], document.getElementById('flows-tbody'), false);
+        document.getElementById('status-text').textContent = `Updated ${new Date().toLocaleTimeString()}`;
+      } catch (err) {
+        document.getElementById('status-text').textContent = `Error: ${err.message}`;
+      }
+    }
+
+    function renderHosts(hosts) {
+      const select = document.getElementById('host-select');
+      const prev = state.host;
+      select.replaceChildren(el('option', { value: '' }, 'All Hosts'));
+      for (const h of hosts) {
+        select.append(el('option', { value: h.host }, `${h.host} (${fmtBytes(h.total_bytes)})`));
+      }
+      select.value = prev;
+
+      const chips = document.getElementById('host-chips');
+      chips.replaceChildren();
+      for (const h of hosts) {
+        const btn = el('button', {
+          type: 'button',
+          className: `host-chip${state.host === h.host ? ' active' : ''}`,
+          onclick: () => {
+            state.host = state.host === h.host ? '' : h.host;
+            document.getElementById('host-select').value = state.host;
+            refreshAll();
+          }
+        },
+          el('strong', {}, h.host),
+          el('span', { className: 'mono', style: 'color: var(--text-muted);' }, h.exporter_ip),
+          el('span', { className: 'mono' }, fmtBytes(h.total_bytes)),
+          ...((h.protocol_versions || []).map(v => el('span', { className: `badge badge-${v}` }, v)))
+        );
+        chips.append(btn);
+      }
+    }
+
+    function renderStats(stats) {
+      document.getElementById('kpi-flows').textContent = (stats.total_flows || 0).toLocaleString();
+      document.getElementById('kpi-bytes').textContent = fmtBytes(stats.total_bytes || 0);
+      document.getElementById('kpi-packets').textContent = `${(stats.total_packets || 0).toLocaleString()} packets`;
+      document.getElementById('kpi-nat').textContent = (stats.nat_flows || 0).toLocaleString();
+
+      const vers = (stats.by_version || []).map(v => `${v.name.toUpperCase()}: ${v.flows.toLocaleString()}`).join(' • ');
+      document.getElementById('kpi-versions').textContent = vers || 'No flows in window';
+
+      const protos = stats.by_proto || [];
+      document.getElementById('kpi-top-proto').textContent = protos.length ? protos[0].name : '--';
+      document.getElementById('kpi-proto-list').textContent = protos.slice(0, 3).map(p => `${p.name} (${fmtBytes(p.bytes)})`).join(' • ') || '--';
+
+      renderChart(stats.time_series || [], stats.bucket_seconds || 60);
+      renderIPList('top-src-list', stats.top_src_ips || []);
+      renderIPList('top-dst-list', stats.top_dst_ips || []);
+      renderPortList('top-port-list', stats.top_dst_ports || []);
+    }
+
+    function renderChart(series, bucketSecs) {
+      const wrap = document.getElementById('chart-wrap');
+      document.getElementById('chart-meta').textContent = `${series.length} buckets (${bucketSecs}s step)`;
+      if (!series.length) {
+        wrap.replaceChildren(el('div', { style: 'padding: 60px; text-align: center; color: var(--text-muted);' }, 'No traffic in selected range'));
+        return;
+      }
+
+      const w = 900;
+      const h = 160;
+      const pad = 12;
+      const maxBytes = Math.max(...series.map(p => p.bytes), 1);
+      const barW = Math.max((w - pad * 2) / series.length - 2, 2);
+
+      const svgNS = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(svgNS, 'svg');
+      svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+      svg.setAttribute('preserveAspectRatio', 'none');
+
+      series.forEach((pt, idx) => {
+        const barH = Math.max(((pt.bytes / maxBytes) * (h - pad * 2)), 2);
+        const x = pad + idx * ((w - pad * 2) / series.length);
+        const y = h - pad - barH;
+        const rect = document.createElementNS(svgNS, 'rect');
+        rect.setAttribute('x', x.toFixed(1));
+        rect.setAttribute('y', y.toFixed(1));
+        rect.setAttribute('width', barW.toFixed(1));
+        rect.setAttribute('height', barH.toFixed(1));
+        rect.setAttribute('rx', '2');
+        rect.setAttribute('fill', '#3b82f6');
+        const title = document.createElementNS(svgNS, 'title');
+        title.textContent = `${fmtTime(pt.timestamp)}: ${fmtBytes(pt.bytes)} (${pt.flows} flows)`;
+        rect.append(title);
+        svg.append(rect);
+      });
+
+      wrap.replaceChildren(svg);
+    }
+
+    function renderIPList(elemId, items) {
+      const container = document.getElementById(elemId);
+      container.replaceChildren();
+      if (!items.length) {
+        container.append(el('div', { style: 'color: var(--text-muted); padding: 10px 0;' }, 'No data'));
+        return;
+      }
+      for (const item of items.slice(0, 8)) {
+        container.append(
+          el('div', { className: 'list-row' },
+            el('button', {
+              type: 'button',
+              className: 'clickable mono',
+              onclick: () => openInspect('ip', item.ip)
+            }, item.ip),
+            el('span', { className: 'mono', style: 'white-space: nowrap;' }, `${fmtBytes(item.bytes)} • ${item.flows}`)
+          )
+        );
+      }
+    }
+
+    function renderPortList(elemId, items) {
+      const container = document.getElementById(elemId);
+      container.replaceChildren();
+      if (!items.length) {
+        container.append(el('div', { style: 'color: var(--text-muted); padding: 10px 0;' }, 'No data'));
+        return;
+      }
+      for (const item of items.slice(0, 8)) {
+        container.append(
+          el('div', { className: 'list-row' },
+            el('button', {
+              type: 'button',
+              className: 'clickable mono',
+              onclick: () => openInspect('port', String(item.port))
+            }, `${item.port}/${item.proto}`),
+            el('span', { className: 'mono', style: 'white-space: nowrap;' }, `${fmtBytes(item.bytes)} • ${item.flows}`)
+          )
+        );
+      }
+    }
+
+    function buildFlowPathNode(f) {
+      const srcBtn = el('button', { type: 'button', className: 'clickable', onclick: () => openInspect('ip', f.src_ip) }, f.src_ip);
+      const sportBtn = el('button', { type: 'button', className: 'clickable', onclick: () => openInspect('port', String(f.src_port)) }, String(f.src_port));
+      const dstBtn = el('button', { type: 'button', className: 'clickable', onclick: () => openInspect('ip', f.dst_ip) }, f.dst_ip);
+      const dportBtn = el('button', { type: 'button', className: 'clickable', onclick: () => openInspect('port', String(f.dst_port)) }, String(f.dst_port));
+
+      const pill = el('div', { className: 'flow-path mono' });
+      if (f.has_nat) {
+        pill.append(el('span', { className: 'badge badge-nat' }, 'NAT'));
+      }
+      pill.append(srcBtn, ':', sportBtn, ' ➔ ');
+      if (f.has_nat && f.post_nat_src_ip) {
+        const natSrcBtn = el('button', { type: 'button', className: 'clickable', onclick: () => openInspect('ip', f.post_nat_src_ip) }, f.post_nat_src_ip);
+        const natDstBtn = el('button', { type: 'button', className: 'clickable', onclick: () => openInspect('ip', f.post_nat_dst_ip || f.dst_ip) }, f.post_nat_dst_ip || f.dst_ip);
+        pill.append('[', natSrcBtn, `:${f.post_nat_src_port || f.src_port}`, ' → ', natDstBtn, `:${f.post_nat_dst_port || f.dst_port}`, '] ➔ ');
+      }
+      pill.append(dstBtn, ':', dportBtn);
+      return pill;
+    }
+
+    function renderFlows(flows, tbody, compact) {
+      tbody.replaceChildren();
+      if (!compact) {
+        document.getElementById('flows-meta').textContent = `${flows.length} flows shown`;
+      }
+      if (!flows.length) {
+        tbody.append(el('tr', {}, el('td', { colspan: compact ? '6' : '8', style: 'text-align: center; color: var(--text-muted); padding: 24px;' }, 'No matching flows found')));
+        return;
+      }
+
+      for (const f of flows) {
+        const row = el('tr', {});
+        row.append(
+          el('td', { 'data-label': 'Time', className: 'mono', style: 'white-space: nowrap;' }, fmtTime(f.flow_end)),
+          el('td', { 'data-label': 'Host' }, f.host)
+        );
+        if (!compact) {
+          row.append(el('td', { 'data-label': 'Format' }, el('span', { className: `badge badge-${f.protocol_version}` }, f.protocol_version)));
+        }
+        row.append(
+          el('td', { 'data-label': 'Proto' }, el('span', { className: 'badge badge-proto' }, f.proto_name || String(f.proto))),
+          el('td', { 'data-label': 'Path' }, buildFlowPathNode(f))
+        );
+        if (!compact) {
+          const ifStr = (f.ingress_ifindex || f.egress_ifindex) ? `${f.ingress_ifindex || 0} → ${f.egress_ifindex || 0}` : '-';
+          row.append(el('td', { 'data-label': 'IfIndex', className: 'mono' }, ifStr));
+        }
+        row.append(
+          el('td', { 'data-label': 'Packets', className: 'mono' }, (f.packets || 0).toLocaleString()),
+          el('td', { 'data-label': 'Bytes', className: 'mono' }, fmtBytes(f.bytes || 0))
+        );
+        tbody.append(row);
+      }
+    }
+
+    async function openInspect(type, value) {
+      const title = document.getElementById('modal-title');
+      title.textContent = type === 'ip' ? `Host / IP: ${value}` : `Port: ${value}`;
+      document.getElementById('dlg-flows').textContent = '...';
+      document.getElementById('dlg-bytes').textContent = '...';
+      document.getElementById('dlg-nat').textContent = '...';
+      document.getElementById('dlg-tbody').replaceChildren();
+      dialogEl.showModal();
+
+      const overrides = type === 'ip' ? { ip: value } : { port: value };
+      const params = buildQueryParams(overrides);
+      const [statsRes, flowsRes] = await Promise.all([
+        fetch(`/api/stats?${params.toString()}`),
+        fetch(`/api/flows?${params.toString()}&limit=200`)
+      ]);
+
+      if (statsRes.ok) {
+        const s = await statsRes.json();
+        document.getElementById('dlg-flows').textContent = (s.total_flows || 0).toLocaleString();
+        document.getElementById('dlg-bytes').textContent = fmtBytes(s.total_bytes || 0);
+        document.getElementById('dlg-nat').textContent = (s.nat_flows || 0).toLocaleString();
+      }
+      if (flowsRes.ok) {
+        renderFlows(await flowsRes.json() || [], document.getElementById('dlg-tbody'), true);
+      }
+    }
+
+    document.getElementById('time-pills').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-last]');
+      if (!btn) return;
+      state.last = btn.dataset.last;
+      for (const b of document.querySelectorAll('#time-pills .pill-btn')) {
+        b.classList.toggle('active', b === btn);
+      }
+      refreshAll();
+    });
+
+    document.getElementById('filter-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      state.host = document.getElementById('host-select').value;
+      state.version = document.getElementById('ver-select').value;
+      state.ip = document.getElementById('ip-input').value.trim();
+      state.port = document.getElementById('port-input').value.trim();
+      state.proto = document.getElementById('proto-select').value;
+      state.nat = document.getElementById('nat-only').checked;
+      refreshAll();
+    });
+
+    document.getElementById('clear-btn').addEventListener('click', () => {
+      state.host = '';
+      state.version = '';
+      state.ip = '';
+      state.port = '';
+      state.proto = '';
+      state.nat = false;
+      document.getElementById('host-select').value = '';
+      document.getElementById('ver-select').value = '';
+      document.getElementById('ip-input').value = '';
+      document.getElementById('port-input').value = '';
+      document.getElementById('proto-select').value = '';
+      document.getElementById('nat-only').checked = false;
+      refreshAll();
+    });
+
+    document.getElementById('refresh-btn').addEventListener('click', refreshAll);
+
+    setInterval(() => {
+      if (document.getElementById('auto-refresh').checked && !dialogEl.open) {
+        refreshAll();
+      }
+    }, 30000);
+
+    refreshAll();
+  </script>
+</body>
+</html>

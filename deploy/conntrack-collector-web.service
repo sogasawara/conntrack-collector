@@ -1,0 +1,15 @@
+[Unit]
+Description=Conntrack Collector Web UI (Decoupled ClickHouse Flow Explorer)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/conntrack-collector/clickhouse.env
+ExecStart=/usr/local/bin/conntrack-collector-web -listen :8090
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
