@@ -7,7 +7,7 @@ Decoupled NetFlow v5 / NetFlow v9 / IPFIX (v10) collector, ClickHouse storage ba
 - **`conntrack-collector`** (`cmd/collector`) — UDP ingest daemon listening on `:9995`, decoding NetFlow v5, NetFlow v9, and IPFIX (including pre/post-NAT tuples, IPv4/IPv6, SNMP ifIndexes, ASNs, and millisecond timestamps) and batch-inserting into ClickHouse.
 - **`conntrack-collector-web`** (`cmd/web`) — Standalone HTTP API and embedded web UI reading from ClickHouse independently so UI updates or restarts never drop UDP flow packets. Requires sign-in (local password, OIDC SSO, or both) and can serve HTTPS itself.
 - **`flowctl`** (`cmd/flowctl`) — CLI for querying active hosts, summaries, top talkers/ports, and filtered flows (`table`, `json`, `csv`).
-- **ClickHouse** (`internal/store/schema.sql`) — Daily-partitioned `MergeTree` table (`flows`) with IPv6/IPv4-mapped Bloom filter indexes, 365-day TTL, and a 1-minute `SummingMergeTree` rollup (`flows_1m`) that answers dashboard statistics whenever no IP or port filter is set. Tables live in the database named by `-ch-db` (default `netflow`).
+- **ClickHouse** (`internal/store/schema.sql`) — Daily-partitioned `MergeTree` table (`flows`) with IPv6/IPv4-mapped Bloom filter indexes, 365-day TTL, and a 1-minute `SummingMergeTree` pre-aggregation (`flows_1m`) that answers unfiltered statistics alongside `flows` on partial edge minutes so totals remain window-exact. Tables live in the database named by `-ch-db` (default `netflow`).
 
 ## Quick Start
 
@@ -150,6 +150,10 @@ Explicit flags override the config file.
 | `-tls-cert` | `""` | Combined PEM file (certificate chain + private key) |
 | `-tls-reload-interval` | `30s` | How often to check `tls-cert` for changes |
 | `-auth-user` | `""` | Override `auth.username` |
+| `-ch-addr` | `127.0.0.1:9000` | ClickHouse native address (`CLICKHOUSE_ADDR`) |
+| `-ch-db` | `netflow` | ClickHouse database (`CLICKHOUSE_DB`) |
+| `-ch-user` | `netflow` | ClickHouse username (`CLICKHOUSE_USER`) |
+| `-ch-pass` | `""` | ClickHouse password (`CLICKHOUSE_PASSWORD`) |
 
 ## Operational Notes
 
