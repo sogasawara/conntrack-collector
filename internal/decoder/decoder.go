@@ -975,11 +975,17 @@ func decodeTemplateRecord(
 		}
 	}
 
-	// Determine whether actual NAT translation occurred
-	if postNATSrcSeen && !f.PostNATSrcIP.Equal(net.IPv6zero) && !f.PostNATSrcIP.Equal(f.SrcIP) {
+	// Determine whether actual NAT translation occurred (ignore 0.0.0.0 / :: placeholders)
+	if isZeroIP(f.PostNATSrcIP) {
+		f.PostNATSrcIP = net.IPv6zero
+	}
+	if isZeroIP(f.PostNATDstIP) {
+		f.PostNATDstIP = net.IPv6zero
+	}
+	if postNATSrcSeen && !isZeroIP(f.PostNATSrcIP) && !f.PostNATSrcIP.Equal(f.SrcIP) {
 		f.HasNAT = true
 	}
-	if postNATDstSeen && !f.PostNATDstIP.Equal(net.IPv6zero) && !f.PostNATDstIP.Equal(f.DstIP) {
+	if postNATDstSeen && !isZeroIP(f.PostNATDstIP) && !f.PostNATDstIP.Equal(f.DstIP) {
 		f.HasNAT = true
 	}
 	if f.PostNATSrcPort != 0 && f.PostNATSrcPort != f.SrcPort {
@@ -990,6 +996,10 @@ func decodeTemplateRecord(
 	}
 
 	return f, inlineRate, offset, nil
+}
+
+func isZeroIP(ip net.IP) bool {
+	return ip == nil || ip.Equal(net.IPv6zero) || ip.Equal(net.IPv4zero)
 }
 
 // firstNonZero picks a counter in order of preference: the per-record delta,

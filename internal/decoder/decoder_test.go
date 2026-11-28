@@ -207,4 +207,36 @@ func TestDecodeIPFIXWithNAT(t *testing.T) {
 	if f.FlowEnd.Sub(f.FlowStart) != 4*time.Second {
 		t.Errorf("expected 4s duration, got %v", f.FlowEnd.Sub(f.FlowStart))
 	}
+
+	// Verify 0.0.0.0 in post-NAT IPv4 IEs does NOT trigger HasNAT=true
+	dBuf2 := new(bytes.Buffer)
+	binary.Write(dBuf2, binary.BigEndian, uint16(10))
+	binary.Write(dBuf2, binary.BigEndian, uint16(16+64))
+	binary.Write(dBuf2, binary.BigEndian, uint32(1700000006))
+	binary.Write(dBuf2, binary.BigEndian, uint32(1))
+	binary.Write(dBuf2, binary.BigEndian, uint32(1))
+	binary.Write(dBuf2, binary.BigEndian, uint16(256))
+	binary.Write(dBuf2, binary.BigEndian, uint16(64))
+	dBuf2.Write([]byte{192, 168, 1, 100})
+	dBuf2.Write([]byte{1, 1, 1, 1})
+	binary.Write(dBuf2, binary.BigEndian, uint16(54000))
+	binary.Write(dBuf2, binary.BigEndian, uint16(443))
+	dBuf2.Write([]byte{0, 0, 0, 0})
+	dBuf2.Write([]byte{0, 0, 0, 0})
+	binary.Write(dBuf2, binary.BigEndian, uint16(0))
+	binary.Write(dBuf2, binary.BigEndian, uint16(0))
+	dBuf2.WriteByte(6)
+	dBuf2.WriteByte(0x10)
+	binary.Write(dBuf2, binary.BigEndian, uint64(2))
+	binary.Write(dBuf2, binary.BigEndian, uint64(200))
+	binary.Write(dBuf2, binary.BigEndian, uint64(1700000002000))
+	binary.Write(dBuf2, binary.BigEndian, uint64(1700000006000))
+	dBuf2.Write([]byte{0, 0})
+	flows2, err := dec.DecodePacket(exporter, dBuf2.Bytes(), now)
+	if err != nil || len(flows2) != 1 {
+		t.Fatalf("DecodePacket zero-NAT error: flows=%d err=%v", len(flows2), err)
+	}
+	if flows2[0].HasNAT {
+		t.Errorf("expected HasNAT=false when postNAT IPv4 is 0.0.0.0, got HasNAT=true (%+v)", flows2[0])
+	}
 }
