@@ -371,15 +371,15 @@ func (d *Decoder) decodeDataSet(
 
 	// payload includes any set padding (RFC 7011 section 3.3.1 / RFC 3954
 	// section 5.3). Both specs require padding to be shorter than the smallest
-	// allowable record, so for a compliant sender the loop condition alone
-	// never decodes padding. A sender whose records are shorter than its
-	// padding breaks that rule, so a short all-zero tail is treated as padding
-	// too rather than decoded into phantom all-zero records.
+	// allowable record, so for a compliant sender the loop condition alone stops
+	// before the padding: once fewer than minLen bytes remain there is no room
+	// for another record. A sender that pads at or beyond its record size
+	// violates that rule, and its trailing bytes cannot be told apart from
+	// additional (possibly all-zero) records; they are decoded as records, the
+	// maximum consistent interpretation, so legitimate zero-valued records at
+	// the end of a set are never silently dropped.
 	recOff := 0
 	for recOff+tmpl.minLen <= len(payload) {
-		if isSetPadding(payload[recOff:]) {
-			break
-		}
 		if tmpl.options {
 			nextOff, err := d.decodeOptionsRecord(tmpl, payload, recOff, isIPFIX, session, receivedAt)
 			if err != nil {
@@ -403,26 +403,6 @@ func (d *Decoder) decodeDataSet(
 		recOff = nextOff
 	}
 	return flows
-}
-
-// maxSetPadding is the longest padding a set can carry: sets are aligned to a
-// 4- or 8-octet boundary, so at most 7 octets are ever added.
-const maxSetPadding = 7
-
-// isSetPadding reports whether rest, the undecoded tail of a data set, is
-// alignment padding: no longer than an alignment gap and all zero octets. A
-// genuine record that matches would have every field zero and carry no
-// information, so nothing useful is lost by dropping it.
-func isSetPadding(rest []byte) bool {
-	if len(rest) > maxSetPadding {
-		return false
-	}
-	for _, b := range rest {
-		if b != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 func (d *Decoder) parseV9Templates(session sessionKey, payload []byte, now time.Time) {

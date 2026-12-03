@@ -546,50 +546,44 @@ func TestCompliantSetPaddingIsIgnored(t *testing.T) {
 	}
 }
 
-func TestOverlongSetPaddingIsNotDecodedAsRecords(t *testing.T) {
+func TestTrailingZeroRecordsAreKept(t *testing.T) {
 	src := udp("10.0.0.1", 2055)
 
-	// A non-compliant sender pads past its own record length: a 1-byte record
-	// with 3 pad bytes must stay one flow, not one real flow plus three
-	// all-zero ones.
-	ipfix := ipfixMsg(1,
-		set(2, tmpl(256, [2]uint16{4, 1})),
-		set(256, uint8(6), []byte{0, 0, 0}),
+	// Padding must be shorter than the smallest record, so it can never fill a
+	// whole record slot. A record whose exported fields are all zero is still a
+	// record and must be stored, not mistaken for alignment padding.
+	single := ipfixMsg(1,
+		set(2, tmpl(256, [2]uint16{1, 4})),
+		set(256, uint32(0)), // one all-zero octetDeltaCount record
 	)
-	flows, _ := New(nil).DecodePacket(src, ipfix, testNow)
-	if len(flows) != 1 || flows[0].Proto != 6 {
-		t.Fatalf("IPFIX 1-byte record + 3 pad: got %d flows (%+v), want 1", len(flows), flows)
+	if flows, _ := New(nil).DecodePacket(src, single, testNow); len(flows) != 1 {
+		t.Fatalf("single zero record: got %d flows, want 1", len(flows))
 	}
 
-	// The same for NetFlow v9: a 2-byte record padded to a 4-byte boundary.
-	v9 := v9Msg(1,
-		set(0, tmpl(256, [2]uint16{7, 2})),
-		set(256, uint16(443), []byte{0, 0}),
+	// Several trailing zero records are all kept, including when the whole
+	// remaining tail is zero and the records are only a few bytes wide.
+	twoSmall := ipfixMsg(1,
+		set(2, tmpl(257, [2]uint16{7, 2})),
+		set(257, uint16(0), uint16(0)), // two zero sourceTransportPort records
 	)
-	flows, _ = New(nil).DecodePacket(src, v9, testNow)
-	if len(flows) != 1 || flows[0].SrcPort != 443 {
-		t.Fatalf("v9 2-byte record + 2 pad: got %d flows (%+v), want 1", len(flows), flows)
+	if flows, _ := New(nil).DecodePacket(src, twoSmall, testNow); len(flows) != 2 {
+		t.Fatalf("two zero 2-byte records: got %d flows, want 2", len(flows))
+	}
+	twoWide := ipfixMsg(1,
+		set(2, tmpl(258, [2]uint16{1, 4})),
+		set(258, uint32(0), uint32(0)),
+	)
+	if flows, _ := New(nil).DecodePacket(src, twoWide, testNow); len(flows) != 2 {
+		t.Fatalf("two zero 4-byte records: got %d flows, want 2", len(flows))
 	}
 
-	// Non-zero trailing records are data, not padding, and are all kept.
+	// Non-zero trailing records are kept too: there is no tail trimming.
 	data := ipfixMsg(1,
 		set(2, tmpl(256, [2]uint16{4, 1})),
 		set(256, uint8(6), uint8(17), uint8(1), uint8(6)),
 	)
-	flows, _ = New(nil).DecodePacket(src, data, testNow)
-	if len(flows) != 4 {
+	if flows, _ := New(nil).DecodePacket(src, data, testNow); len(flows) != 4 {
 		t.Fatalf("four 1-byte records: got %d flows, want 4", len(flows))
-	}
-
-	// Only the tail is examined: an all-zero record followed by real data is
-	// still a record.
-	mid := ipfixMsg(1,
-		set(2, tmpl(256, [2]uint16{1, 4})),
-		set(256, uint32(1000), uint32(0), uint32(5)),
-	)
-	flows, _ = New(nil).DecodePacket(src, mid, testNow)
-	if len(flows) != 3 {
-		t.Fatalf("zero record between two real ones: got %d flows, want 3", len(flows))
 	}
 }
 
